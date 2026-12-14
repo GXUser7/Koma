@@ -67,8 +67,7 @@ fun bytes(value: Long): String = if (value >= GB) "%.2f ГБ".format(value.toDou
     else "${value / 1048576} МБ"
 
 fun profileName(id: String): String = when (normalizeProfile(id)) {
-    "litert_gemma4_e4b" -> "Gemma 4 · E4B (GPU LiteRT)"
-    "litert_gemma4_e2b" -> "Gemma 4 · E2B (GPU LiteRT)"
+    "gemma4_sub_e4b" -> "TranslateGemma4 Sub · E4B"
     "plamo3_2b" -> "PLaMo-3 · 2B (JA/EN)"
     "hymt3_7b" -> "Hy-MT3 · 7B (Макс. качество)"
     "litert_hymt3" -> "Hy-MT3 · GPU (LiteRT)"
@@ -78,8 +77,7 @@ fun profileName(id: String): String = when (normalizeProfile(id)) {
 }
 
 fun shortProfileName(id: String): String = when (normalizeProfile(id)) {
-    "litert_gemma4_e4b" -> "Gemma 4 E4B"
-    "litert_gemma4_e2b" -> "Gemma 4 E2B"
+    "gemma4_sub_e4b" -> "Gemma4 Sub E4B"
     "plamo3_2b" -> "PLaMo-3 2B"
     "hymt3_7b" -> "Hy-MT3 7B"
     "litert_hymt3" -> "Hy-MT3 GPU"
@@ -89,8 +87,7 @@ fun shortProfileName(id: String): String = when (normalizeProfile(id)) {
 }
 
 fun profileSubtitle(id: String): String = when (normalizeProfile(id)) {
-    "litert_gemma4_e4b" -> "Флагманский быстрый GPU · 12–16 ГБ"
-    "litert_gemma4_e2b" -> "Быстрый GPU для 8 ГБ · 3.50/5"
+    "gemma4_sub_e4b" -> "Живой перевод диалогов · EN 4.8/5 · JA 4.4/5 · 12–16 ГБ"
     "plamo3_2b" -> "Живой перевод манги · 1.68 ГБ · 6–8+ ГБ"
     "hymt3_7b" -> "Студийный перевод 4.53/5 · 12–16 ГБ · Vulkan/OpenCL GPU"
     "litert_hymt3" -> "Быстрый GPU без нагрева · 3.85/5 · 6–8+ ГБ"

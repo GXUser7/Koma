@@ -192,32 +192,67 @@ fun Segment(index: Int, size: Int, manga: Manga? = null, action: (() -> Unit)? =
 
 @Composable
 fun Connected(labels: List<String>, selected: Set<Int>, icons: List<Int> = emptyList(), choose: (Int) -> Unit) {
-    ButtonGroup(overflowIndicator = { ButtonGroupDefaults.OverflowIndicator(it) },
-        modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-        labels.forEachIndexed { i, label ->
-            customItem(buttonGroupContent = {
-                val active = i in selected
-                val touch = remember { MutableInteractionSource() }
-                val outer by animateDpAsState(if (active) 20.dp else 16.dp, spring())
-                val start = if (i == 0 || active) outer else 5.dp
-                val end = if (i == labels.lastIndex || active) outer else 5.dp
-                val bg by animateColorAsState(if (active) C.primaryContainer else C.surfaceContainerHigh)
-                val fg = if (active) C.onPrimaryContainer else C.onSurfaceVariant
-                Row(Modifier.weight(1f).animateWidth(touch).height(40.dp)
-                    .clip(RoundedCornerShape(start, end, end, start)).background(bg)
-                    .semantics { this.selected = active }
-                    .clickable(touch, LocalIndication.current, role = Role.Button) { choose(i) },
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
-                    icons.getOrNull(i)?.let {
-                        Symbol(it, size = 16, color = fg)
-                        Spacer(Modifier.width(5.dp))
+    if (labels.isEmpty()) return
+    if (labels.size == 1) {
+        val active = 0 in selected
+        val touch = remember { MutableInteractionSource() }
+        val pressed by touch.collectIsPressedAsState()
+        val scale by animateFloatAsState(if (pressed) .97f else 1f, spring(stiffness = 600f))
+        val radius by animateDpAsState(if (active) 20.dp else 16.dp, spring())
+        val bg by animateColorAsState(if (active) C.primaryContainer else C.surfaceContainerHigh)
+        val fg = if (active) C.onPrimaryContainer else C.onSurfaceVariant
+        Row(
+            Modifier.fillMaxWidth().scale(scale).height(40.dp)
+                .clip(RoundedCornerShape(radius)).background(bg)
+                .semantics { this.selected = active }
+                .clickable(touch, LocalIndication.current, role = Role.Button) { choose(0) }
+                .padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            icons.getOrNull(0)?.let {
+                Symbol(it, size = 16, color = fg)
+                Spacer(Modifier.width(6.dp))
+            }
+            Text(
+                labels[0],
+                style = MaterialTheme.typography.labelMedium,
+                color = fg,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        return
+    }
+    key(labels.size) {
+        ButtonGroup(overflowIndicator = { ButtonGroupDefaults.OverflowIndicator(it) },
+            modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+            labels.forEachIndexed { i, label ->
+                customItem(buttonGroupContent = {
+                    val active = i in selected
+                    val touch = remember { MutableInteractionSource() }
+                    val outer = if (active) 20.dp else 16.dp
+                    val start by animateDpAsState(if (i == 0 || active) outer else 5.dp, spring())
+                    val end by animateDpAsState(if (i == labels.lastIndex || active) outer else 5.dp, spring())
+                    val bg by animateColorAsState(if (active) C.primaryContainer else C.surfaceContainerHigh)
+                    val fg = if (active) C.onPrimaryContainer else C.onSurfaceVariant
+                    Row(Modifier.weight(1f).animateWidth(touch).height(40.dp)
+                        .clip(RoundedCornerShape(start, end, end, start)).background(bg)
+                        .semantics { this.selected = active }
+                        .clickable(touch, LocalIndication.current, role = Role.Button) { choose(i) }
+                        .padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
+                        icons.getOrNull(i)?.let {
+                            Symbol(it, size = 16, color = fg)
+                            Spacer(Modifier.width(5.dp))
+                        }
+                        Text(label, style = MaterialTheme.typography.labelMedium, color = fg, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis)
                     }
-                    Text(label, style = MaterialTheme.typography.labelMedium, color = fg, maxLines = 1,
-                        overflow = TextOverflow.Ellipsis)
-                }
-            }, menuContent = { menu ->
-                DropdownMenuItem({ Text(label) }, { menu.dismiss(); choose(i) })
-            })
+                }, menuContent = { menu ->
+                    DropdownMenuItem({ Text(label) }, { menu.dismiss(); choose(i) })
+                })
+            }
         }
     }
 }

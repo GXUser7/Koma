@@ -17,6 +17,11 @@ import java.nio.file.StandardCopyOption
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicLong
 
+internal data class OnnxExecPolicy(
+    val threads: Int,
+    val threadPriority: Int
+)
+
 internal object Onnx {
     private const val TAG = "KomaOnnx"
     private const val OPT_CACHE_DIR = "onnx_opt"
@@ -28,14 +33,49 @@ internal object Onnx {
     private val optTmpSeq = AtomicLong(0L)
     private val uncacheableOrtKeys = Collections.synchronizedSet(HashSet<String>())
 
-    /** When true (background eco mode), caps ONNX threads to 1–2 and runs inference at BACKGROUND thread priority. */
+    /** When true (background mode), ONNX scales threads and thread priority based on real thermal status. */
     @Volatile var backgroundEco: Boolean = false
 
+    /** Live Android PowerManager thermal status provider (0=NONE, 1=LIGHT, 2=MODERATE, >=3=SEVERE). */
+    @Volatile var thermalStatusProvider: () -> Int = { 0 }
+
+    /**
+     * Resolve ONNX thread count and OS thread priority from foreground/background state and device temperature.
+     * Avoids pinning cool background OCR into Android's throttled THREAD_PRIORITY_BACKGROUND (+10) cgroup,
+     * only stepping down to +10 / 1-2 threads when the device actually warms up (>= MODERATE).
+     */
+    internal fun resolveExecPolicy(
+        perfCores: Int,
+        backgroundEco: Boolean,
+        thermalStatus: Int
+    ): OnnxExecPolicy {
+        val perf = perfCores.coerceIn(2, 4)
+        return if (!backgroundEco) {
+            when {
+                thermalStatus <= 1 -> OnnxExecPolicy(perf, Process.THREAD_PRIORITY_DEFAULT)
+                thermalStatus == 2 -> OnnxExecPolicy((perf - 1).coerceAtLeast(2), Process.THREAD_PRIORITY_DEFAULT)
+                else -> OnnxExecPolicy(2, 2)
+            }
+        } else {
+            when {
+                thermalStatus <= 0 -> OnnxExecPolicy(perf.coerceIn(3, 4), 4)
+                thermalStatus == 1 -> OnnxExecPolicy((perf - 1).coerceAtLeast(2), 6)
+                thermalStatus == 2 -> OnnxExecPolicy(2, Process.THREAD_PRIORITY_BACKGROUND)
+                else -> OnnxExecPolicy(1, Process.THREAD_PRIORITY_BACKGROUND)
+            }
+        }
+    }
+
     internal inline fun <R> withEcoPriority(eco: Boolean = backgroundEco, block: () -> R): R {
-        if (!eco) return block()
+        val targetPriority = resolveExecPolicy(
+            perfCores = perfThreads(),
+            backgroundEco = eco,
+            thermalStatus = runCatching { thermalStatusProvider() }.getOrDefault(0)
+        ).threadPriority
+        if (targetPriority <= Process.THREAD_PRIORITY_DEFAULT) return block()
         val prev = runCatching { Process.getThreadPriority(Process.myTid()) }.getOrNull()
         if (prev != null) {
-            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
+            runCatching { Process.setThreadPriority(targetPriority) }
         }
         return try {
             block()
@@ -98,8 +138,8 @@ internal object Onnx {
         saveOrtPath: String?
     ): OrtSession = OrtSession.SessionOptions().use { options ->
         options.setOptimizationLevel(optLevel)
-        // Use pure CPU EP (MLAS ARMv8/v9 NEON) — NEVER addXnnpack(), which in ORT 1.22.0 leaks
-        // ~1.05 GB/run permanently past session.close() and is slower than CPU EP on ComicDetector.
+        // Use pure CPU EP (MLAS ARMv8/v9 NEON) — NEVER addXnnpack() (leaks ~1.05 GB/run in ORT 1.22.0)
+        // and NEVER addNnapi() (hangs >2 min compiling 7 partitions on Tensor G4 for ComicDetector).
         // CPU EP's per-session arena frees cleanly on session.close() (~20 MB PSS); keep arena off
         // only for huge legacy NLLB quantized models so they stay lean.
         options.setCPUArenaAllocator(!large)
@@ -162,7 +202,8 @@ internal object Onnx {
     ): OrtSession = withEcoPriority(backgroundEco) {
         val large = file.name.endsWith("_model_quantized.onnx")
         val perf = perfThreads()
-        val threads = if (backgroundEco) (perf / 2).coerceIn(1, 2) else perf
+        val thermal = runCatching { thermalStatusProvider() }.getOrDefault(0)
+        val threads = resolveExecPolicy(perf, backgroundEco, thermal).threads
         val optLevel = if (large) {
             OrtSession.SessionOptions.OptLevel.BASIC_OPT
         } else {

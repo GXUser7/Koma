@@ -30,8 +30,16 @@ interface ModelDownloadListener {
     fun onDownloadFinished(anyActive: Boolean, completedName: String?, error: String?)
 }
 
-class ModelManager internal constructor(private val root: File, client: OkHttpClient) {
-    constructor(context: Context, client: OkHttpClient) : this(File(context.filesDir, "models"), client)
+class ModelManager internal constructor(
+    private val root: File,
+    client: OkHttpClient,
+    private val importRoot: File? = null
+) {
+    constructor(context: Context, client: OkHttpClient) : this(
+        root = File(context.filesDir, "models"),
+        client = client,
+        importRoot = context.getExternalFilesDir(null)?.let { File(it, "models_import") }
+    )
     private val http = client.newBuilder()
         .callTimeout(0, TimeUnit.SECONDS)
         .readTimeout(90, TimeUnit.SECONDS)
@@ -41,6 +49,7 @@ class ModelManager internal constructor(private val root: File, client: OkHttpCl
     private val jobs = mutableMapOf<String, Job>()
     private val transfer = Mutex()
     private val pruning = AtomicBoolean(false)
+    private val importing = AtomicBoolean(false)
 
     /** Optional hook invoked before deleting a model directory (e.g. unload warm native LLM under Stages.exclusive). */
     @Volatile var onBeforeDelete: (suspend (String) -> Unit)? = null
@@ -53,6 +62,7 @@ class ModelManager internal constructor(private val root: File, client: OkHttpCl
 
     init {
         schedulePruneRemovedModels()
+        scheduleImportStagedModels()
     }
 
     private fun directory(id: String) = File(root, id)
@@ -78,12 +88,104 @@ class ModelManager internal constructor(private val root: File, client: OkHttpCl
     /** Re-scan local filesDir/models/ (e.g. after adb push or external cleanup). */
     fun refresh() {
         schedulePruneRemovedModels()
+        scheduleImportStagedModels()
         progress.update { current ->
             manifest.mapValues { (id, bundle) ->
                 val prev = current[id]
                 if (prev?.running == true) prev else bundle.status()
             }
         }
+    }
+
+    private fun scheduleImportStagedModels() {
+        val staging = importRoot ?: return
+        if (!staging.exists() || !staging.isDirectory) return
+        if (!importing.compareAndSet(false, true)) return
+        scope.launch {
+            try {
+                importStagedModels(staging)
+            } finally {
+                importing.set(false)
+            }
+        }
+    }
+
+    /**
+     * Import SHA-256-verified models staged in app-private external storage
+     * (`Android/data/<pkg>/files/models_import/<id>/<file>`) into [root] and remove staged copies.
+     */
+    internal suspend fun importStagedModels(
+        stagingRoot: File? = importRoot,
+        catalog: Map<String, Bundle> = manifest
+    ): Int {
+        if (stagingRoot == null || !stagingRoot.exists() || !stagingRoot.isDirectory) return 0
+        var importedCount = 0
+        for ((id, bundle) in catalog) {
+            val stagedDir = File(stagingRoot, id)
+            if (!stagedDir.isDirectory) continue
+            val isDownloading = synchronized(this) { jobs[id]?.isCompleted == false }
+            if (isDownloading) continue
+            val hasCandidates = bundle.files.any { File(stagedDir, it.name).isFile }
+            if (!hasCandidates) continue
+            transfer.withLock {
+                val stillDownloading = synchronized(this@ModelManager) { jobs[id]?.isCompleted == false }
+                if (stillDownloading) return@withLock
+                var touched = false
+                try {
+                    for (entry in bundle.files) {
+                        val staged = File(stagedDir, entry.name)
+                        if (!staged.isFile) continue
+                        val dest = bundle.path(entry)
+                        if (dest.length() == entry.bytes) {
+                            staged.delete()
+                            continue
+                        }
+                        if (staged.length() != entry.bytes) continue
+                        if (!touched) {
+                            touched = true
+                            update(id, bundle.status().copy(running = true, error = null))
+                        }
+                        val folder = directory(id)
+                        if (!folder.mkdirs() && !folder.isDirectory) continue
+                        if (folder.usableSpace < entry.bytes) {
+                            runCatching { Log.w(TAG, "Not enough space to import staged $id/${entry.name}") }
+                            continue
+                        }
+                        val temp = dest.partial
+                        if (temp.exists()) temp.delete()
+                        val digest = MessageDigest.getInstance("SHA-256")
+                        var copied = 0L
+                        staged.inputStream().use { input ->
+                            FileOutputStream(temp).buffered().use { output ->
+                                val buf = ByteArray(1024 * 1024)
+                                while (true) {
+                                    currentCoroutineContext().ensureActive()
+                                    val count = input.read(buf)
+                                    if (count < 0) break
+                                    digest.update(buf, 0, count)
+                                    output.write(buf, 0, count)
+                                    copied += count
+                                }
+                            }
+                        }
+                        val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+                        if (copied == entry.bytes && actualSha == entry.sha256 && temp.renameTo(dest)) {
+                            staged.delete()
+                            importedCount++
+                            runCatching { Log.i(TAG, "Imported staged model $id/${entry.name} (${entry.bytes} bytes)") }
+                        } else {
+                            temp.delete()
+                            runCatching { Log.w(TAG, "Rejected staged $id/${entry.name}: size=$copied sha=$actualSha") }
+                        }
+                    }
+                    if (stagedDir.listFiles()?.isEmpty() == true) stagedDir.delete()
+                } finally {
+                    if (touched) update(id, bundle.status())
+                }
+            }
+        }
+        if (stagingRoot.listFiles()?.isEmpty() == true) stagingRoot.delete()
+        return importedCount
     }
 
     private fun schedulePruneRemovedModels() {

@@ -30,6 +30,8 @@ import app.koma.reader.core.*
 import app.koma.reader.storage.*
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 import android.Manifest
 import android.os.Build
@@ -107,7 +109,7 @@ private fun Continue(item: LibraryItem) {
     val ops = actions.current
     val chapter by produceState<ChapterItem?>(null, item.chapterKey, item.page) { value = model.dao.chapter(item.chapterKey) }
     chapter?.let { entry ->
-        val resume = { ops.read(Reading(item.manga, entry.copy(page = item.page), item.autoRu)) }
+        val resume = { ops.read(Reading(item.manga, entry.copy(page = item.page), effectiveAutoRu(item.autoRu, entry.chapter.language))) }
         Segment(0, 1, item.manga, resume) {
             Column(Modifier.weight(1f)) {
                 Text("ПРОДОЛЖИТЬ", style = MaterialTheme.typography.labelSmall, color = C.primary)
@@ -166,7 +168,8 @@ fun Updates() {
             itemsIndexed(entries, key = { _, it -> it.key }) { i, entry ->
                 val book = books.getValue(entry.mangaKey)
                 val task = tasks.find { it.key == entry.key }
-                val read = { ops.read(Reading(book.manga, entry, book.autoRu)) }
+                val translateChapter = effectiveAutoRu(book.autoRu, entry.chapter.language)
+                val read = { ops.read(Reading(book.manga, entry, translateChapter)) }
                 Segment(i, entries.size, book.manga, read) {
                     Column(Modifier.weight(1f)) {
                         Name(book.manga.title)
@@ -179,10 +182,10 @@ fun Updates() {
                         entry.downloaded -> Square(R.drawable.ic_play_arrow, "Читать", action = read)
                         else -> Square(
                             R.drawable.ic_download,
-                            if (book.autoRu && !entry.chapter.language.equals("ru", true)) "Скачать и перевести" else "Скачать"
+                            if (translateChapter) "Скачать и перевести" else "Скачать"
                         ) {
-                            if (book.autoRu && !entry.chapter.language.equals("ru", true)) requestNotificationsIfNeeded()
-                            model.action { model.storage.enqueue(entry.chapter, translate = book.autoRu, now = true) }
+                            if (translateChapter) requestNotificationsIfNeeded()
+                            model.action { model.storage.enqueue(entry.chapter, translate = translateChapter, now = true) }
                         }
                     }
                 }
@@ -191,20 +194,75 @@ fun Updates() {
     }
 }
 
+internal data class TaskStatusDisplay(
+    val text: String,
+    val showProgressBar: Boolean = false,
+    val indeterminate: Boolean = false,
+    val progress: Float = 0f,
+    val isError: Boolean = false
+)
+
+internal fun resolveTaskStatusDisplay(
+    task: DownloadTask,
+    waitingForCharger: Boolean,
+    live: TaskLiveInfo?
+): TaskStatusDisplay = when (task.state) {
+    "ERROR" -> TaskStatusDisplay(
+        text = task.error ?: "Ошибка",
+        isError = true
+    )
+    "PAUSED" -> TaskStatusDisplay(text = "На паузе")
+    "QUEUED" -> TaskStatusDisplay(text = if (waitingForCharger) "Ждёт зарядку" else "В очереди")
+    else -> {
+        val clamped = task.progress.coerceIn(0f, 1f)
+        val pct = (100 * clamped).toInt()
+        val liveText = live?.text?.trim().orEmpty()
+        val indeterminate = live?.indeterminate ?: (clamped <= 0f)
+        val baseText = liveText.ifEmpty {
+            if (task.state == "TRANSLATING") "Перевод RU" else "Скачивание"
+        }
+        val text = if (!indeterminate && '%' !in baseText) {
+            meta(baseText, "$pct%")
+        } else {
+            baseText
+        }
+        TaskStatusDisplay(
+            text = text,
+            showProgressBar = true,
+            indeterminate = indeterminate,
+            progress = clamped
+        )
+    }
+}
+
 @Composable
 fun TaskStatus(task: DownloadTask) {
     val model = vm
     val prefs by model.settings.collectAsStateWithLifecycle()
+    val live by remember(task.key) {
+        model.storage.liveTaskInfo.map { it[task.key] }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(model.storage.liveTaskInfo.value[task.key])
     val waitingForCharger = remember(task, prefs.charging) {
         model.storage.isTaskWaitingForCharger(task)
     }
-    when (task.state) {
-        "ERROR" -> Text(task.error ?: "Ошибка", color = C.error, style = MaterialTheme.typography.bodySmall, maxLines = 3)
-        "PAUSED" -> Meta("На паузе")
-        "QUEUED" -> Meta(if (waitingForCharger) "Ждёт зарядку" else "В очереди")
-        else -> {
-            Meta(meta(if (task.state == "TRANSLATING") "Перевод RU" else "Скачивание", "${(100 * task.progress).toInt()}%"))
-            LinearWavyProgressIndicator(progress = { task.progress }, modifier = Modifier.fillMaxWidth().padding(top = 4.dp))
+    val display = resolveTaskStatusDisplay(
+        task = task,
+        waitingForCharger = waitingForCharger,
+        live = live
+    )
+    if (display.isError) {
+        Text(display.text, color = C.error, style = MaterialTheme.typography.bodySmall, maxLines = 3)
+    } else {
+        Meta(display.text)
+        if (display.showProgressBar) {
+            if (display.indeterminate) {
+                LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth().padding(top = 4.dp))
+            } else {
+                LinearWavyProgressIndicator(
+                    progress = { display.progress },
+                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
+                )
+            }
         }
     }
 }

@@ -33,23 +33,28 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * Staged Burst-OCR runner: loads ComicDetector once across a burst of pages, closes it,
- * then runs Manga-OCR (JA) or cached ML Kit TextRecognizer (EN/KO/ZH).
- * - Normal manga pages (<= 6.5 MP and <= 3200px edge) decode once via BitmapFactory and reuse
- *   fixed-size Skia canvases (1024x1024 for ComicDetector, 1600x1600 for ALL ML Kit calls —
- *   full-page and missed-bubble fallback sheets alike) so ML Kit never rebuilds XNNPACK interpreters.
+ * Staged Burst-OCR runner:
+ * - For JA (`japanese != null`): loads ComicDetector once across a burst of pages, closes it,
+ *   then runs Manga-OCR (`encoder_int8` + `decoder_int8`) with disk-cached `.ort` graphs.
+ * - For EN/KO/ZH (`japanese == null`): runs cached ML Kit TextRecognizer DIRECTLY once per page
+ *   on a fixed 1600x1600 canvas (skipping the 95 MB CPU ComicDetector completely for 5-15x speedup
+ *   and zero XNNPACK interpreter rebuilds).
  * - Giant webtoons stream bounded tiles via BitmapRegionDecoder so 20,000px strips never OOM.
  */
 internal class OcrPage(
     private val app: Context,
-    private val detectorDir: File,
+    private val detectorDir: File?,
     private val japanese: File?,
     private val language: String
 ) : AutoCloseable {
-    private var detection = Onnx.open(
-        File(detectorDir, "comic-text-detector.onnx"),
-        cacheDir = app.cacheDir
-    )
+    private var detection = if (detectorDir != null) {
+        Onnx.open(
+            File(detectorDir, "comic-text-detector.onnx"),
+            cacheDir = app.cacheDir
+        )
+    } else {
+        null
+    }
     private var released = false
 
     private class DetectedScan(
@@ -79,11 +84,21 @@ internal class OcrPage(
         onProgress: ((stage: String, done: Int, total: Int) -> Unit)? = null
     ): List<TranslatedPage> {
         if (files.isEmpty()) return emptyList()
+        val filterPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+
+        // Fast direct ML Kit path for EN/KO/ZH: skip the 95 MB FP32 CPU ComicDetector completely!
+        if (japanese == null && detection == null) {
+            return scanMlKitDirectBurst(
+                files = files,
+                filterPaint = filterPaint,
+                onPageReady = onPageReady,
+                onProgress = onProgress
+            )
+        }
 
         // Keep the single decoded bitmap across Pass 1 -> Pass 2 for 1-page Reader scans to avoid a 2nd disk decode.
         var keptSinglePageBitmap: Bitmap? = null
         val detected = ArrayList<DetectedScan>(files.size)
-        val filterPaint = Paint(Paint.FILTER_BITMAP_FLAG)
 
         try {
             // Pass 1: Detect boxes for all pages in the burst using ONE ComicDetector session + reusable 1024x1024 Skia canvas.
@@ -93,7 +108,7 @@ internal class OcrPage(
             val letterboxCanvas = Canvas(letterboxBitmap)
             val letterboxPixels = IntArray(ComicDetector.SIDE * ComicDetector.SIDE)
             try {
-                val detector = ComicDetector(detection)
+                val detector = ComicDetector(requireNotNull(detection) { "ComicDetector session not initialized" })
                 for ((fileIdx, file) in files.withIndex()) {
                     currentCoroutineContext().ensureActive()
                     onProgress?.invoke("detect", fileIdx, files.size)
@@ -784,10 +799,254 @@ internal class OcrPage(
         return edgeColor(rect.width(), rect.height()) { dx, dy -> bitmap.getPixel(x0 + dx, y0 + dy) }
     }
 
+    /**
+     * Direct full-page / full-tile ML Kit OCR for EN/KO/ZH: skips the 95 MB CPU ComicDetector CNN
+     * completely, using ML Kit's own layout detector on a fixed 1600x1600 canvas (zero XNNPACK
+     * interpreter rebuilds) and [buildMlKitDirectBubbles] for bubble clustering, padding & ordering.
+     */
+    @Suppress("DEPRECATION")
+    private suspend fun scanMlKitDirectBurst(
+        files: List<File>,
+        filterPaint: Paint,
+        onPageReady: (suspend (index: Int, page: TranslatedPage) -> Unit)?,
+        onProgress: ((stage: String, done: Int, total: Int) -> Unit)?
+    ): List<TranslatedPage> {
+        val (script, recognizer) = acquireRecognizer(language)
+        var pageCanvasBitmap: Bitmap? = null
+        val results = ArrayList<TranslatedPage>(files.size)
+        try {
+            ensureRecognizerInstalled(script, recognizer)
+            val canvasBitmap = Bitmap.createBitmap(MLKIT_CANVAS_SIDE, MLKIT_CANVAS_SIDE, Bitmap.Config.ARGB_8888)
+            pageCanvasBitmap = canvasBitmap
+            val pageCanvas = Canvas(canvasBitmap)
+
+            for ((idx, file) in files.withIndex()) {
+                currentCoroutineContext().ensureActive()
+                onProgress?.invoke("detect", idx, files.size)
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(file.path, bounds)
+                val page: TranslatedPage = if (isNormalPage(bounds.outWidth, bounds.outHeight)) {
+                    val pageBitmap = decodeFullPage(file)
+                    try {
+                        val pageW = pageBitmap.width
+                        val pageH = pageBitmap.height
+                        val placement = drawIntoFixedCanvas(
+                            canvas = pageCanvas,
+                            canvasSide = MLKIT_CANVAS_SIDE,
+                            pad = MLKIT_PAGE_PAD,
+                            maxScale = MLKIT_PAGE_MAX_SCALE,
+                            source = pageBitmap,
+                            srcRect = Rect(0, 0, pageW, pageH),
+                            paint = filterPaint
+                        )
+                        val visionText = withContext(NonCancellable) {
+                            recognizer.process(InputImage.fromBitmap(canvasBitmap, 0)).await()
+                        }
+                        val blocks = extractMlKitBlocks(
+                            visionText = visionText,
+                            region = Box(0, 0, pageW, pageH),
+                            srcW = pageW,
+                            srcH = pageH,
+                            placement = placement,
+                            sourceBitmap = pageBitmap
+                        )
+                        val direct = buildMlKitDirectBubbles(blocks, pageW, pageH, language)
+                        onProgress?.invoke("ocr", direct.size, direct.size)
+                        val wf = pageW.toFloat()
+                        val hf = pageH.toFloat()
+                        val bubbles = direct.mapIndexed { bubbleIdx, item ->
+                            val color = edgeColorFromBitmap(pageBitmap, item.box)
+                            SpeechBubble(
+                                bubbleIdx,
+                                item.box.x0 / wf, item.box.y0 / hf,
+                                item.box.x1 / wf, item.box.y1 / hf,
+                                color, item.text
+                            )
+                        }
+                        TranslatedPage(pageW, pageH, language, bubbles)
+                    } finally {
+                        pageBitmap.recycle()
+                    }
+                } else {
+                    val source = requireNotNull(BitmapRegionDecoder.newInstance(file.path, false)) {
+                        "Формат страницы не поддерживается"
+                    }
+                    try {
+                        val pageW = source.width
+                        val pageH = source.height
+                        val allBlocks = mutableListOf<OcrTextBlock>()
+                        for (tile in tiles(pageW, pageH)) {
+                            currentCoroutineContext().ensureActive()
+                            source.withTile(tile) { tileBitmap ->
+                                val placement = drawIntoFixedCanvas(
+                                    canvas = pageCanvas,
+                                    canvasSide = MLKIT_CANVAS_SIDE,
+                                    pad = MLKIT_PAGE_PAD,
+                                    maxScale = MLKIT_PAGE_MAX_SCALE,
+                                    source = tileBitmap,
+                                    srcRect = Rect(0, 0, tileBitmap.width, tileBitmap.height),
+                                    paint = filterPaint
+                                )
+                                val visionText = withContext(NonCancellable) {
+                                    recognizer.process(InputImage.fromBitmap(canvasBitmap, 0)).await()
+                                }
+                                allBlocks.addAll(
+                                    extractMlKitBlocks(
+                                        visionText = visionText,
+                                        region = tile,
+                                        srcW = tileBitmap.width,
+                                        srcH = tileBitmap.height,
+                                        placement = placement,
+                                        sourceBitmap = tileBitmap
+                                    )
+                                )
+                            }
+                        }
+                        val direct = buildMlKitDirectBubbles(allBlocks, pageW, pageH, language)
+                        onProgress?.invoke("ocr", direct.size, direct.size)
+                        val wf = pageW.toFloat()
+                        val hf = pageH.toFloat()
+                        val bubbles = direct.mapIndexed { bubbleIdx, item ->
+                            var color = Color.WHITE
+                            source.withTile(item.box) { crop ->
+                                color = edgeColor(crop.width, crop.height, crop::getPixel)
+                            }
+                            SpeechBubble(
+                                bubbleIdx,
+                                item.box.x0 / wf, item.box.y0 / hf,
+                                item.box.x1 / wf, item.box.y1 / hf,
+                                color, item.text
+                            )
+                        }
+                        TranslatedPage(pageW, pageH, language, bubbles)
+                    } finally {
+                        source.recycle()
+                    }
+                }
+                results.add(page)
+                onPageReady?.invoke(idx, page)
+            }
+            return results
+        } finally {
+            pageCanvasBitmap?.recycle()
+            releaseRecognizer()
+        }
+    }
+
+    /**
+     * Measure dominant-color share along a thin 1-ring border around [localBox] in [bitmap] (0f..1f).
+     * Works for ANY solid speech-bubble color (white, black, JoJo red/magenta/orange/peach) while
+     * scoring low on textured artwork/crosshatching/flames behind SFX.
+     */
+    private fun borderUniformity(bitmap: Bitmap, localBox: Box): Float {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w <= 2 || h <= 2) return 1f
+        val pad = minOf(14, maxOf(4, minOf(localBox.width, localBox.height) / 4))
+        val x0 = (localBox.x0 - pad).coerceIn(0, w - 1)
+        val y0 = (localBox.y0 - pad).coerceIn(0, h - 1)
+        val x1 = (localBox.x1 + pad).coerceIn(x0, w - 1)
+        val y1 = (localBox.y1 + pad).coerceIn(y0, h - 1)
+        val samples = IntArray(32)
+        var n = 0
+        for (k in 0 until 8) {
+            val tx = x0 + (x1 - x0) * k / 7
+            val ty = y0 + (y1 - y0) * k / 7
+            samples[n++] = bitmap.getPixel(tx, y0)
+            samples[n++] = bitmap.getPixel(tx, y1)
+            samples[n++] = bitmap.getPixel(x0, ty)
+            samples[n++] = bitmap.getPixel(x1, ty)
+        }
+        var bestCount = 0
+        for (i in 0 until n) {
+            val c = samples[i]
+            val r = Color.red(c)
+            val g = Color.green(c)
+            val b = Color.blue(c)
+            var close = 0
+            for (j in 0 until n) {
+                val o = samples[j]
+                if (abs(r - Color.red(o)) <= 28 &&
+                    abs(g - Color.green(o)) <= 28 &&
+                    abs(b - Color.blue(o)) <= 28
+                ) {
+                    close++
+                }
+            }
+            if (close > bestCount) bestCount = close
+        }
+        return bestCount.toFloat() / n
+    }
+
+    private fun extractMlKitBlocks(
+        visionText: Text,
+        region: Box,
+        srcW: Int,
+        srcH: Int,
+        placement: CanvasPlacement,
+        sourceBitmap: Bitmap? = null
+    ): List<OcrTextBlock> {
+        val invScale = 1f / placement.scale
+        val scaleX = invScale * region.width / srcW.coerceAtLeast(1)
+        val scaleY = invScale * region.height / srcH.coerceAtLeast(1)
+        fun mapRect(r: Rect): Box? {
+            val x0 = region.x0 + ((r.left - placement.offsetX) * scaleX).roundToInt().coerceIn(0, region.width)
+            val y0 = region.y0 + ((r.top - placement.offsetY) * scaleY).roundToInt().coerceIn(0, region.height)
+            val x1 = region.x0 + ((r.right - placement.offsetX) * scaleX).roundToInt().coerceIn(0, region.width)
+            val y1 = region.y0 + ((r.bottom - placement.offsetY) * scaleY).roundToInt().coerceIn(0, region.height)
+            return if (x1 > x0 && y1 > y0) Box(x0, y0, x1, y1) else null
+        }
+        val out = ArrayList<OcrTextBlock>(visionText.textBlocks.size)
+        for (block in visionText.textBlocks) {
+            val blockLines = ArrayList<OcrTextLine>(block.lines.size)
+            for (line in block.lines) {
+                val lineRect = line.boundingBox ?: continue
+                val lineBox = mapRect(lineRect) ?: continue
+                val lineText = line.text.trim()
+                if (lineText.isEmpty()) continue
+                val elements = ArrayList<OcrTextElement>(line.elements.size)
+                for (el in line.elements) {
+                    val elRect = el.boundingBox ?: continue
+                    val elBox = mapRect(elRect) ?: continue
+                    val elText = el.text.trim()
+                    if (elText.isNotEmpty()) {
+                        elements.add(OcrTextElement(elText, elBox))
+                    }
+                }
+                val conf = line.confidence.takeIf { it.isFinite() && it >= 0f } ?: 1f
+                val ang = line.angle.takeIf { it.isFinite() } ?: 0f
+                blockLines.add(OcrTextLine(lineText, lineBox, elements, confidence = conf, angle = ang))
+            }
+            if (blockLines.isEmpty()) continue
+            val blockBox = block.boundingBox?.let(::mapRect) ?: Box(
+                blockLines.minOf { it.box.x0 },
+                blockLines.minOf { it.box.y0 },
+                blockLines.maxOf { it.box.x1 },
+                blockLines.maxOf { it.box.y1 }
+            )
+            val unif = if (sourceBitmap != null) {
+                val sx = sourceBitmap.width.toFloat() / region.width.coerceAtLeast(1)
+                val sy = sourceBitmap.height.toFloat() / region.height.coerceAtLeast(1)
+                val localBox = Box(
+                    x0 = ((blockBox.x0 - region.x0) * sx).roundToInt(),
+                    y0 = ((blockBox.y0 - region.y0) * sy).roundToInt(),
+                    x1 = ((blockBox.x1 - region.x0) * sx).roundToInt(),
+                    y1 = ((blockBox.y1 - region.y0) * sy).roundToInt()
+                )
+                borderUniformity(sourceBitmap, localBox)
+            } else {
+                1f
+            }
+            out.add(OcrTextBlock(blockBox, blockLines, bgUniformity = unif))
+        }
+        return out
+    }
+
     override fun close() {
         if (!released) {
             released = true
-            detection.close()
+            detection?.close()
+            detection = null
         }
     }
 

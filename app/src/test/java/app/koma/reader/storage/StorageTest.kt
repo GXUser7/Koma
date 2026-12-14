@@ -463,17 +463,31 @@ class StorageTest {
         assertTrue(d4.writeDb)
         assertTrue(d4.notify)
 
-        val d5 = throttle.evaluate("TRANSLATING", 0.5f, "Подготовка перевода · 10 стр.", nowMs = 1_390L)
-        assertEquals(0.5f, d5.progress, 0.0001f)
+        val d5 = throttle.evaluate("TRANSLATING", 0f, "Подготовка перевода · 10 стр.", nowMs = 1_390L)
+        assertEquals(0f, d5.progress, 0.0001f)
         assertTrue(d5.writeDb)
         assertTrue(d5.notify)
 
-        val d6 = throttle.evaluate("TRANSLATING", 0.55f, "Поиск текста · 1 / 10 стр.", nowMs = 1_400L)
+        val d6 = throttle.evaluate("TRANSLATING", 0.05f, "Поиск текста · 1 / 10 стр.", nowMs = 1_400L)
+        assertEquals(0.05f, d6.progress, 0.0001f)
         assertTrue(d6.writeDb)
         assertTrue(d6.notify)
-        val d7 = throttle.evaluate("TRANSLATING", 0.56f, "Поиск текста · 1 / 10 стр.", nowMs = 1_410L)
+        // Same stage key within throttle window is coalesced even when page counter ticks rapidly.
+        val d7 = throttle.evaluate("TRANSLATING", 0.06f, "Поиск текста · 2 / 10 стр.", nowMs = 1_410L)
         assertFalse(d7.writeDb)
         assertFalse(d7.notify)
+        // New stage key flushes immediately even inside the throttle window.
+        val d8 = throttle.evaluate("TRANSLATING", 0.15f, "Загрузка модели PLaMo-3…", nowMs = 1_420L)
+        assertTrue(d8.writeDb)
+        assertTrue(d8.notify)
+    }
+
+    @Test fun ocrProgressWeightsReflectLanguageAndProfile() {
+        assertEquals(0f, ocrProgressWeight(hasOcr = false, language = "en", profile = "plamo3_2b"), 0.0001f)
+        assertEquals(0.15f, ocrProgressWeight(hasOcr = true, language = "en", profile = "plamo3_2b"), 0.0001f)
+        assertEquals(0.30f, ocrProgressWeight(hasOcr = true, language = "ja", profile = "plamo3_2b"), 0.0001f)
+        assertEquals(0.65f, ocrProgressWeight(hasOcr = true, language = "en", profile = "fast"), 0.0001f)
+        assertEquals(0.80f, ocrProgressWeight(hasOcr = true, language = "ja", profile = "fast"), 0.0001f)
     }
 
     // Одна страница PDF с таблицей xref. Здесь проверяется копирование потока SAF.

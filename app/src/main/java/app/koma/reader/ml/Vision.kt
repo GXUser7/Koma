@@ -474,6 +474,9 @@ internal fun cleanOcrText(raw: String, language: String): String {
     return out.toString()
 }
 
+/** True iff bubble text contains at least one letter worth sending to an LLM/MT translator. */
+internal fun isTranslatableBubbleText(text: String): Boolean = text.any { it.isLetter() }
+
 /** Pure geometric representation of an ML Kit recognized word/element in full-page pixel coordinates. */
 internal data class OcrTextElement(
     val text: String,
@@ -484,8 +487,252 @@ internal data class OcrTextElement(
 internal data class OcrTextLine(
     val text: String,
     val box: Box,
-    val elements: List<OcrTextElement> = emptyList()
+    val elements: List<OcrTextElement> = emptyList(),
+    val confidence: Float = 1f,
+    val angle: Float = 0f
 )
+
+/** Pure geometric representation of an ML Kit recognized TextBlock in full-page pixel coordinates. */
+internal data class OcrTextBlock(
+    val box: Box,
+    val lines: List<OcrTextLine>,
+    val bgUniformity: Float = 1f
+)
+
+internal data class DirectBubble(
+    val box: Box,
+    val text: String
+)
+
+private data class MlKitBlockCluster(
+    var box: Box,
+    val lines: MutableList<OcrTextLine>,
+    var avgLineHeight: Float,
+    var bgUniformity: Float
+)
+
+/**
+ * Build speech bubbles directly from ML Kit TextBlocks (for EN/KO/ZH) without running the heavy
+ * 95 MB ComicTextDetector CNN on CPU:
+ * 1. Filters empty/speckle noise lines and deduplicates overlapping blocks from webtoon tile seams.
+ * 2. Conservatively merges stacked blocks belonging to the same speech bubble (strong horizontal
+ *    alignment + tight vertical line spacing + similar font height).
+ * 3. Pads each bubble gently so translated overlay covers the original lettering, clamping any
+ *    adjacent padded edges at their raw midpoint so neighboring bubbles never overlap.
+ * 4. Orders bubbles using [orderCluster] (preserving exact `(box, text)` pairing).
+ */
+internal fun buildMlKitDirectBubbles(
+    blocks: List<OcrTextBlock>,
+    pageWidth: Int,
+    pageHeight: Int,
+    language: String
+): List<DirectBubble> {
+    if (blocks.isEmpty() || pageWidth <= 0 || pageHeight <= 0) return emptyList()
+
+    fun joinLinesText(lines: List<OcrTextLine>): String {
+        if (lines.isEmpty()) return ""
+        val verticalMajority = (language == "zh" || language == "ja") &&
+            lines.count { it.box.height > it.box.width * 1.8f } > lines.size / 2
+        val raw = if (verticalMajority) {
+            lines.sortedWith(
+                compareByDescending<OcrTextLine> { (it.box.x0 + it.box.x1) / 2 }.thenBy { it.box.y0 }
+            ).joinToString("\n") { it.text }
+        } else {
+            val byCenterY = lines.sortedBy { (it.box.y0 + it.box.y1) / 2 }
+            val rows = mutableListOf<MutableList<OcrTextLine>>()
+            for (line in byCenterY) {
+                val targetRow = rows.firstOrNull { row ->
+                    val refY0 = row.minOf { it.box.y0 }
+                    val refY1 = row.maxOf { it.box.y1 }
+                    val refH = max(1, refY1 - refY0)
+                    val overlapY = min(refY1, line.box.y1) - max(refY0, line.box.y0)
+                    overlapY >= min(refH, max(1, line.box.height)) * 0.45f
+                }
+                if (targetRow != null) targetRow.add(line) else rows.add(mutableListOf(line))
+            }
+            val joinInline = if (language == "zh" || language == "ja") "" else " "
+            rows.sortedBy { row -> row.minOf { it.box.y0 } }
+                .joinToString("\n") { row ->
+                    row.sortedBy { it.box.x0 }.joinToString(joinInline) { it.text }
+                }
+        }
+        return cleanOcrText(raw, language)
+    }
+
+    val initial = ArrayList<MlKitBlockCluster>(blocks.size)
+    for (block in blocks) {
+        val validLines = block.lines.mapNotNull { line ->
+            val t = line.text.trim()
+            val b = Box(
+                line.box.x0.coerceIn(0, pageWidth - 1),
+                line.box.y0.coerceIn(0, pageHeight - 1),
+                line.box.x1.coerceIn(1, pageWidth),
+                line.box.y1.coerceIn(1, pageHeight)
+            )
+            val extremeGarbageStroke = abs(line.angle) > 45f && line.confidence < 0.55f
+            if (t.isEmpty() || b.width < 3 || b.height < 4 || extremeGarbageStroke) null else line.copy(text = t, box = b)
+        }
+        if (validLines.isEmpty()) continue
+        if (joinLinesText(validLines).isEmpty()) continue
+        val tight = Box(
+            x0 = validLines.minOf { it.box.x0 },
+            y0 = validLines.minOf { it.box.y0 },
+            x1 = validLines.maxOf { it.box.x1 },
+            y1 = validLines.maxOf { it.box.y1 }
+        )
+        val avgH = validLines.map { max(1, it.box.height) }.average().toFloat()
+        initial.add(MlKitBlockCluster(tight, validLines.toMutableList(), avgH, block.bgUniformity))
+    }
+    if (initial.isEmpty()) return emptyList()
+
+    // Deduplicate overlapping blocks across webtoon tile overlap seams (keep richer/larger text).
+    val deduped = mutableListOf<MlKitBlockCluster>()
+    for (cand in initial.sortedByDescending { it.lines.sumOf { l -> l.text.length } * 1000L + it.box.area }) {
+        val duplicate = deduped.any { existing ->
+            cand.box.iou(existing.box) > 0.45f ||
+                cand.box.containedIn(existing.box) > 0.72f ||
+                existing.box.containedIn(cand.box) > 0.72f
+        }
+        if (!duplicate) deduped.add(cand)
+    }
+
+    // Conservatively merge vertically stacked blocks inside the same speech bubble.
+    // Scales vertical tolerance by line height (no hard 26px cap that splits hi-res scans).
+    val clusters = deduped.sortedWith(compareBy<MlKitBlockCluster> { it.box.y0 }.thenBy { it.box.x0 }).toMutableList()
+    var mergedAny = true
+    while (mergedAny) {
+        mergedAny = false
+        outer@ for (i in 0 until clusters.size) {
+            val a = clusters[i]
+            val angA = a.lines.map { it.angle }.average().toFloat()
+            for (j in i + 1 until clusters.size) {
+                val b = clusters[j]
+                val avgH = (a.avgLineHeight + b.avgLineHeight) * 0.5f
+                val maxH = max(a.avgLineHeight, b.avgLineHeight)
+                val minH = max(1f, min(a.avgLineHeight, b.avgLineHeight))
+                if (maxH / minH > 1.85f) continue
+                if (max(a.box.width, b.box.width) > pageWidth * 0.85f) continue
+                val angB = b.lines.map { it.angle }.average().toFloat()
+                if (abs(angA - angB) > 10f) continue
+
+                val gapY = max(b.box.y0 - a.box.y1, a.box.y0 - b.box.y1)
+                val maxGapY = min(pageHeight * 0.045f, avgH * 0.85f)
+                if (gapY < -avgH * 0.35f || gapY > maxGapY) continue
+
+                val overlapX = min(a.box.x1, b.box.x1) - max(a.box.x0, b.box.x0)
+                val minW = max(1, min(a.box.width, b.box.width))
+                val maxW = max(1, max(a.box.width, b.box.width))
+                val centerDiffX = abs(((a.box.x0 + a.box.x1) - (b.box.x0 + b.box.x1)) * 0.5f)
+                val aligned = overlapX >= minW * 0.40f ||
+                    (overlapX >= minW * 0.18f && centerDiffX <= maxW * 0.32f)
+                if (!aligned) continue
+
+                val union = Box(
+                    x0 = min(a.box.x0, b.box.x0),
+                    y0 = min(a.box.y0, b.box.y0),
+                    x1 = max(a.box.x1, b.box.x1),
+                    y1 = max(a.box.y1, b.box.y1)
+                )
+                a.lines.addAll(b.lines)
+                a.box = union
+                a.avgLineHeight = a.lines.map { max(1, it.box.height) }.average().toFloat()
+                a.bgUniformity = max(a.bgUniformity, b.bgUniformity)
+                clusters.removeAt(j)
+                mergedAny = true
+                break@outer
+            }
+        }
+    }
+
+    // Filter out standalone SFX, tilted artwork labels, katakana misreads, and margin page numbers
+    // AFTER merging so legitimate short/punctuation trailing lines inside real bubbles stay attached.
+    val filtered = ArrayList<MlKitBlockCluster>(clusters.size)
+    for (c in clusters) {
+        val text = joinLinesText(c.lines)
+        if (text.isEmpty()) continue
+        val lineCount = c.lines.size
+        val maxConf = c.lines.maxOf { it.confidence }
+        val avgConf = c.lines.map { it.confidence }.average().toFloat()
+        val sortedAbsAngles = c.lines.map { abs(it.angle) }.sorted()
+        val medianAbsAngle = sortedAbsAngles[sortedAbsAngles.size / 2]
+        val letterCount = text.count { it.isLetter() }
+        val pureDigits = text.all { it.isDigit() }
+
+        val isMarginPageNumber = lineCount == 1 && pureDigits &&
+            (c.box.y0 >= pageHeight * 0.88f || c.box.y1 <= pageHeight * 0.10f)
+        val isLowConfSingleLine = lineCount == 1 && maxConf < 0.50f
+        val isTiltedSingleLineSfx = lineCount == 1 && medianAbsAngle > 11f
+        val isNoisyShortSfx = lineCount == 1 && letterCount <= 4 && c.bgUniformity < 0.52f && maxConf < 0.65f
+        val isIsolatedSingleLatinChar = language == "en" && lineCount == 1 && letterCount == 1 &&
+            text.length <= 2 && maxConf < 0.85f
+        val isExtremeAngleNoise = medianAbsAngle > 45f && avgConf < 0.48f
+
+        if (isMarginPageNumber || isLowConfSingleLine || isTiltedSingleLineSfx ||
+            isNoisyShortSfx || isIsolatedSingleLatinChar || isExtremeAngleNoise
+        ) {
+            continue
+        }
+        filtered.add(c)
+    }
+    if (filtered.isEmpty()) return emptyList()
+
+    // Pad tight text bounds into clean speech-bubble overlay boxes without invading neighbors.
+    val rawBoxes = filtered.map { it.box }
+    val padded = filtered.map { c ->
+        val padX = (c.avgLineHeight * 0.35f).toInt().coerceIn(6, 20)
+        val padY = (c.avgLineHeight * 0.28f).toInt().coerceIn(5, 16)
+        Box(
+            x0 = (c.box.x0 - padX).coerceIn(0, pageWidth - 1),
+            y0 = (c.box.y0 - padY).coerceIn(0, pageHeight - 1),
+            x1 = (c.box.x1 + padX).coerceIn(1, pageWidth),
+            y1 = (c.box.y1 + padY).coerceIn(1, pageHeight)
+        )
+    }.toMutableList()
+
+    for (i in padded.indices) {
+        for (j in i + 1 until padded.size) {
+            if (padded[i].intersectionArea(padded[j]) <= 0) continue
+            val ra = rawBoxes[i]
+            val rb = rawBoxes[j]
+            if (ra.intersectionArea(rb) > 0) continue
+            if (ra.x1 <= rb.x0) {
+                val mid = (ra.x1 + rb.x0) / 2
+                padded[i] = padded[i].copy(x1 = min(padded[i].x1, mid))
+                padded[j] = padded[j].copy(x0 = max(padded[j].x0, mid))
+            } else if (rb.x1 <= ra.x0) {
+                val mid = (rb.x1 + ra.x0) / 2
+                padded[j] = padded[j].copy(x1 = min(padded[j].x1, mid))
+                padded[i] = padded[i].copy(x0 = max(padded[i].x0, mid))
+            } else if (ra.y1 <= rb.y0) {
+                val mid = (ra.y1 + rb.y0) / 2
+                padded[i] = padded[i].copy(y1 = min(padded[i].y1, mid))
+                padded[j] = padded[j].copy(y0 = max(padded[j].y0, mid))
+            } else if (rb.y1 <= ra.y0) {
+                val mid = (rb.y1 + ra.y0) / 2
+                padded[j] = padded[j].copy(y1 = min(padded[j].y1, mid))
+                padded[i] = padded[i].copy(y0 = max(padded[i].y0, mid))
+            }
+        }
+    }
+
+    val indexed = ArrayList<Pair<Box, String>>(filtered.size)
+    for (i in filtered.indices) {
+        val text = joinLinesText(filtered[i].lines)
+        val box = padded[i]
+        if (text.isNotEmpty() && box.width >= 6 && box.height >= 6) {
+            indexed.add(box to text)
+        }
+    }
+    if (indexed.isEmpty()) return emptyList()
+
+    // Order via orderCluster using unique score index tags so (box, text) mapping stays exact.
+    val taggedBoxes = indexed.mapIndexed { idx, (box, _) -> box.copy(score = idx.toFloat()) }
+    val ordered = orderCluster(taggedBoxes, rtl = language == "ja")
+    return ordered.map { orderedBox ->
+        val idx = orderedBox.score.toInt()
+        DirectBubble(indexed[idx].first, indexed[idx].second)
+    }
+}
 
 private data class OcrFragment(val text: String, val box: Box)
 

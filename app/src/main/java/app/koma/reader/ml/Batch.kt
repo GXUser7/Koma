@@ -41,6 +41,18 @@ internal object Batch {
     private const val PLAMO3_MSG_TAG = "<|plamo:msg|>"
     private const val PLAMO3_OUTPUT_PREFIX = "<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>ru<|plamo:msg|>"
 
+    // SubWave native Gemma 4 turn format for TranslateGemma4 Sub E4B.
+    // CRITICAL:
+    // 1. Prefix MUST NOT start with "<bos>" because bridge.cpp tokenizes prefix with
+    //    add_special=true, parse_special=true (adding "<bos>" would produce double BOS [2, 2]!).
+    // 2. Prefix MUST NOT contain "<|think|>" and dynamic turn MUST end at "<|turn>model\n"
+    //    WITHOUT "<|channel>thought\n<channel|>" — live GGUF probing proved empty thought channels
+    //    trigger English CoT reasoning on the fine-tuned SubWave checkpoint!
+    internal const val GEMMA4_SUB_PREV_PAGE_SEED_PAIRS = 2
+    internal const val GEMMA4_SUB_MAX_HISTORY_PAIRS = 4
+    internal const val GEMMA4_SUB_MAX_HISTORY_CHARS = 900
+    internal const val GEMMA4_SUB_HISTORY_ITEM_MAX_CHARS = 180
+
     /**
      * Freeze every bubble ID, array length, and order in GBNF, and bound each string
      * to 1..240 chars so a model can never loop unboundedly inside one bubble.
@@ -75,8 +87,11 @@ internal object Batch {
     fun buildSystemPrompt(
         language: String,
         context: TranslationContext,
-        family: ModelFamily = ModelFamily.GEMMA4
+        family: ModelFamily = ModelFamily.HYMT
     ): String {
+        if (family == ModelFamily.GEMMA4_SUB) {
+            return buildGemma4SubSystemPrompt(language, context)
+        }
         val lang = language.lowercase().substringBefore('-')
         val name = languageName(lang)
         val sb = StringBuilder(1024)
@@ -229,20 +244,25 @@ internal object Batch {
                         history = context.previousLines.takeLast(PLAMO3_PREV_PAGE_SEED_PAIRS)
                     )
                 }
+                ModelFamily.GEMMA4_SUB -> {
+                    buildGemma4SubPrefix(language, context) to buildGemma4SubDynamic(
+                        src = bubbles.firstOrNull()?.original.orEmpty(),
+                        history = context.previousLines.takeLast(GEMMA4_SUB_PREV_PAGE_SEED_PAIRS)
+                    )
+                }
                 else -> {
-                    // Gemma 4 turn tokens with thinking channel pre-closed BEFORE GBNF forces '['.
-                    "<|turn>system\n$systemPrompt<turn|>\n" to
-                        "<|turn>user\n$userPayload<turn|>\n<|turn>model\n<|channel>thought\n<channel|>"
+                    "$HY_BOS$systemPrompt$HY_SYS_END" to "$HY_USER$userPayload$HY_ASSISTANT"
                 }
             }
         }
         val maxTokens = (bubbles.size * 96 + 64).coerceIn(128, 1024)
         val isHyMt = family == ModelFamily.HYMT || family == ModelFamily.HYMT_7B
         val baseTemp = if (isHyMt) 0.35f else 0.38f
-        val sampling = if (family == ModelFamily.PLAMO3) {
-            plamo3Sampling(retry = tempBoost > 0f || repeatPenaltyBoost > 0f || seed != 0)
-        } else {
-            SamplingConfig(
+        val isRetry = tempBoost > 0f || repeatPenaltyBoost > 0f || seed != 0
+        val sampling = when (family) {
+            ModelFamily.PLAMO3 -> plamo3Sampling(retry = isRetry)
+            ModelFamily.GEMMA4_SUB -> gemma4SubSampling(retry = isRetry)
+            else -> SamplingConfig(
                 temp = (baseTemp + tempBoost).coerceIn(0.10f, 0.95f),
                 minP = 0.05f,
                 topP = if (isHyMt) 0.60f else 0.85f,
@@ -258,7 +278,7 @@ internal object Batch {
         return PromptPlan(
             prefix = prefix,
             dynamic = dynamic,
-            grammar = if (family == ModelFamily.PLAMO3) "" else grammar(bubbles),
+            grammar = if (family == ModelFamily.PLAMO3 || family == ModelFamily.GEMMA4_SUB) "" else grammar(bubbles),
             jsonSchema = jsonSchema(bubbles),
             sampling = sampling
         )
@@ -266,7 +286,7 @@ internal object Batch {
 
     /** Compatibility helper for desktop LiveModels tool. */
     fun prompt(language: String, bubbles: List<SpeechBubble>, gemma: Boolean = false): String {
-        val family = if (gemma) ModelFamily.GEMMA4 else ModelFamily.HYMT
+        val family = if (gemma) ModelFamily.GEMMA4_SUB else ModelFamily.HYMT
         val p = plan(family, language, bubbles, TranslationContext(), isLiteRt = false)
         return p.prefix + p.dynamic
     }
@@ -422,6 +442,10 @@ internal object Batch {
         val results = ArrayList<SpeechBubble>(bubbles.size)
         for ((idx, bubble) in bubbles.withIndex()) {
             onBubbleStart?.invoke(idx, bubbles.size)
+            if (!isTranslatableBubbleText(bubble.original)) {
+                results.add(bubble.copy(ru = bubble.original.trim()))
+                continue
+            }
             val dynamic = buildPlamo3Dynamic(lang, bubble.original, history)
             val first = parsePlamo3Output(generate(dynamic, plamo3Sampling(retry = false)))
             val firstBad = first.isBlank() || hasRepetitionLoop(first) || hasCjkLeak(first)
@@ -453,6 +477,255 @@ internal object Batch {
                 if (cleanSrc.isNotEmpty() && cleanRu.isNotEmpty()) {
                     history.add(cleanSrc to cleanRu)
                     compactPlamo3HistoryIfNeeded(lang, history)
+                }
+            }
+            results.add(bubble.copy(ru = finalRu))
+        }
+        return results
+    }
+
+    private val gemma4ControlRegex = Regex(
+        "<(?:bos|eos|pad|unk|mask|\\|turn|turn\\||\\|think\\||\\|thought\\||\\|channel|channel\\||\\|tool[^>|]*|tool[^>|]*\\|)>",
+        RegexOption.IGNORE_CASE
+    )
+    private val subWaveSectionRegex = Regex(
+        "\\[(?:PREVIOUS_SOURCE|PREVIOUS_TRANSLATION|CURRENT_SOURCE|CURRENT_TRANSLATION|TRANSLATION)]",
+        RegexOption.IGNORE_CASE
+    )
+    private val thinkBlockRegex = Regex("<(?:thought|think)>.*?</(?:thought|think)>", setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE))
+    private val gemma4StopCutRegex = Regex(
+        "(?:<turn\\|>|<\\|turn>|<eos>|<\\|tool_call>|<\\|tool_response>|\\[CURRENT_SOURCE]|\\[PREVIOUS_SOURCE]|\\[PREVIOUS_TRANSLATION])",
+        RegexOption.IGNORE_CASE
+    )
+    private val leadingSubWaveLabelRegex = Regex(
+        "^\\s*\\[(?:CURRENT_TRANSLATION|TRANSLATION)]\\s*:?\\s*",
+        RegexOption.IGNORE_CASE
+    )
+
+    /** Strip Gemma 4 control tokens & SubWave markers so raw OCR text cannot break turns or sections. */
+    internal fun sanitizeGemma4SubText(text: String): String =
+        text.replace(gemma4ControlRegex, "")
+            .replace(subWaveSectionRegex, "")
+            .replace(multiSpaceRegex, " ")
+            .trim()
+
+    /**
+     * Exact official SubWave system instruction for TranslateGemma4 Sub E4B
+     * (matching the `17slever17/translate-gemma-4-sub-e4b-GGUF` model card and benchmark
+     * that scored EN 4.8/5 & JA 4.4/5), with optional manga title & glossary in `RULES:`.
+     */
+    fun buildGemma4SubSystemPrompt(
+        language: String,
+        context: TranslationContext = TranslationContext()
+    ): String {
+        val name = languageName(language)
+        val sb = StringBuilder(384)
+        sb.append("TASK: Translate ").append(name).append(" subtitles into Russian.\n")
+        val rules = buildList {
+            val title = sanitizeGemma4SubText(context.title)
+            if (title.isNotEmpty()) {
+                val genres = context.genres.take(4).map(::sanitizeGemma4SubText).filter { it.isNotEmpty() }
+                add(if (genres.isNotEmpty()) "Title: $title (${genres.joinToString(", ")})" else "Title: $title")
+            }
+            val glossaryParts = context.glossary.take(24).mapNotNull { term ->
+                val src = sanitizeGemma4SubText(term.source)
+                val tgt = sanitizeGemma4SubText(term.target)
+                if (src.isEmpty() || tgt.isEmpty()) null
+                else {
+                    val note = sanitizeGemma4SubText(term.note)
+                    if (note.isNotEmpty()) "$src => $tgt ($note)" else "$src => $tgt"
+                }
+            }
+            if (glossaryParts.isNotEmpty()) {
+                add("Glossary: ${glossaryParts.joinToString("; ")}")
+            }
+        }
+        if (rules.isNotEmpty()) {
+            sb.append("RULES: ").append(rules.joinToString(". ")).append(".\n")
+        }
+        sb.append("STYLE: friendly.\n")
+        sb.append(
+            "Translate only CURRENT_SOURCE. PREVIOUS_SOURCE and PREVIOUS_TRANSLATION are context only. " +
+                "Preserve meaning, tone, slang, profanity, uncertainty, repetitions and incomplete speech. " +
+                "Return only the final translation without labels or commentary."
+        )
+        return sb.toString()
+    }
+
+    /**
+     * Static KV-cached system turn for TranslateGemma4 Sub E4B.
+     * Deliberately omits `<bos>` (bridge.cpp passes `add_special=true`) and `<|think|>` (disables reasoning).
+     */
+    fun buildGemma4SubPrefix(
+        language: String,
+        context: TranslationContext = TranslationContext()
+    ): String = "<|turn>system\n${buildGemma4SubSystemPrompt(language, context)}<turn|>\n"
+
+    /**
+     * Build the dynamic Gemma 4 SubWave turn (`[PREVIOUS_SOURCE] / [PREVIOUS_TRANSLATION] / [CURRENT_SOURCE]`).
+     * Ends at `<|turn>model\n` without empty thought-channel prefill so the fine-tuned SubWave model
+     * emits the clean Russian translation directly and stops on EOG `<turn|>`.
+     */
+    fun buildGemma4SubDynamic(
+        src: String,
+        history: List<Pair<String, String>> = emptyList(),
+        maxHistoryPairs: Int = GEMMA4_SUB_MAX_HISTORY_PAIRS,
+        maxHistoryChars: Int = GEMMA4_SUB_MAX_HISTORY_CHARS
+    ): String {
+        val cleanCurrent = sanitizeGemma4SubText(src)
+        val cleaned = ArrayList<Pair<String, String>>(history.size)
+        if (maxHistoryPairs > 0 && maxHistoryChars > 0) {
+            for ((prevSrc, prevRu) in history) {
+                val cs = sanitizeGemma4SubText(prevSrc).take(GEMMA4_SUB_HISTORY_ITEM_MAX_CHARS)
+                val cr = sanitizeGemma4SubText(prevRu).take(GEMMA4_SUB_HISTORY_ITEM_MAX_CHARS)
+                if (cs.isNotEmpty() && cr.isNotEmpty()) {
+                    cleaned.add(cs to cr)
+                }
+            }
+        }
+        val startByPairs = (cleaned.size - maxHistoryPairs.coerceAtLeast(0)).coerceAtLeast(0)
+        val bounded = cleaned.subList(startByPairs, cleaned.size)
+        var firstIdx = 0
+        var totalChars = bounded.sumOf { (s, r) -> s.length + r.length + 2 }
+        while (firstIdx < bounded.size && totalChars > maxHistoryChars) {
+            val (s, r) = bounded[firstIdx]
+            totalChars -= (s.length + r.length + 2)
+            firstIdx++
+        }
+        val sb = StringBuilder(totalChars + cleanCurrent.length + 128)
+        sb.append("<|turn>user\n")
+        if (firstIdx < bounded.size) {
+            sb.append("[PREVIOUS_SOURCE]\n")
+            for (i in firstIdx until bounded.size) {
+                if (i > firstIdx) sb.append('\n')
+                sb.append(bounded[i].first)
+            }
+            sb.append("\n\n[PREVIOUS_TRANSLATION]\n")
+            for (i in firstIdx until bounded.size) {
+                if (i > firstIdx) sb.append('\n')
+                sb.append(bounded[i].second)
+            }
+            sb.append("\n\n")
+        }
+        sb.append("[CURRENT_SOURCE]\n").append(cleanCurrent)
+        sb.append("<turn|>\n<|turn>model\n")
+        return sb.toString()
+    }
+
+    /** Verified SubWave sampling: low-temp benchmark pass (EN 4.8/5, JA 4.4/5), stronger retry on bad output. */
+    fun gemma4SubSampling(retry: Boolean = false): SamplingConfig = if (!retry) {
+        SamplingConfig(
+            temp = 0.15f,
+            minP = 0.05f,
+            topP = 0.85f,
+            topK = 20,
+            repeatPenalty = 1.02f,
+            repeatLastN = 64,
+            maxTokens = 160,
+            seed = 42
+        )
+    } else {
+        SamplingConfig(
+            temp = 0.30f,
+            minP = 0.05f,
+            topP = 0.85f,
+            topK = 20,
+            repeatPenalty = 1.08f,
+            repeatLastN = 64,
+            maxTokens = 160,
+            presencePenalty = 0.15f,
+            seed = 1337
+        )
+    }
+
+    /**
+     * Clean raw TranslateGemma4 Sub E4B single-bubble output:
+     * strips any leaked reasoning/thought channels (`<|thought|>`, `<|channel>thought...<channel|>`,
+     * `<think>...</think>`, `<thought>...</thought>`), trailing turn/control tokens, and collapses whitespace.
+     */
+    fun parseGemma4SubOutput(raw: String): String {
+        var s = thinkBlockRegex.replace(raw, "")
+        val channelEnd = s.lastIndexOf("<channel|>")
+        if (channelEnd >= 0) {
+            s = s.substring(channelEnd + "<channel|>".length)
+        }
+        val thoughtMarker = s.lastIndexOf("<|thought|>")
+        if (thoughtMarker >= 0) {
+            s = s.substring(thoughtMarker + "<|thought|>".length)
+        }
+        val openChannel = s.indexOf("<|channel>")
+        if (openChannel >= 0) {
+            s = s.substring(0, openChannel)
+        }
+        s = gemma4StopCutRegex.find(s)?.let { s.substring(0, it.range.first) } ?: s
+        s = leadingSubWaveLabelRegex.replace(s, "")
+        s = s.replace(gemma4ControlRegex, "")
+            .replace(multiSpaceRegex, " ")
+            .trim()
+        if (s.length >= 2 && s.startsWith('"') && s.endsWith('"') && s.count { it == '"' } == 2) {
+            s = s.substring(1, s.length - 1).trim()
+        }
+        return s
+    }
+
+    /**
+     * Translate a page bubble-by-bubble with TranslateGemma4 Sub E4B in its native SubWave sliding-context
+     * format (up to 4 preceding pairs, seeded with up to 2 pairs from the preceding page), fast-skipping
+     * non-translatable bubbles via [isTranslatableBubbleText] and retrying any blank, looped, or
+     * CJK-leaking bubble once with [gemma4SubSampling](retry = true).
+     */
+    fun translateGemma4Sub(
+        bubbles: List<SpeechBubble>,
+        previousLines: List<Pair<String, String>> = emptyList(),
+        onBubbleStart: ((index: Int, total: Int) -> Unit)? = null,
+        generate: (dynamicPrompt: String, sampling: SamplingConfig) -> String
+    ): List<SpeechBubble> {
+        if (bubbles.isEmpty()) return emptyList()
+        val history = previousLines.mapNotNull { (prevSrc, prevRu) ->
+            val cleanSrc = sanitizeGemma4SubText(prevSrc).take(GEMMA4_SUB_HISTORY_ITEM_MAX_CHARS)
+            val cleanRu = sanitizeGemma4SubText(prevRu).take(GEMMA4_SUB_HISTORY_ITEM_MAX_CHARS)
+            if (cleanSrc.isNotEmpty() && cleanRu.isNotEmpty()) cleanSrc to cleanRu else null
+        }.takeLast(GEMMA4_SUB_PREV_PAGE_SEED_PAIRS).toMutableList()
+        val results = ArrayList<SpeechBubble>(bubbles.size)
+        for ((idx, bubble) in bubbles.withIndex()) {
+            onBubbleStart?.invoke(idx, bubbles.size)
+            if (!isTranslatableBubbleText(bubble.original)) {
+                results.add(bubble.copy(ru = bubble.original.trim()))
+                continue
+            }
+            val dynamic = buildGemma4SubDynamic(bubble.original, history)
+            val first = parseGemma4SubOutput(generate(dynamic, gemma4SubSampling(retry = false)))
+            val firstBad = first.isBlank() || hasRepetitionLoop(first) || hasCjkLeak(first)
+            val finalRu = if (!firstBad) {
+                first
+            } else {
+                val second = try {
+                    parseGemma4SubOutput(generate(dynamic, gemma4SubSampling(retry = true)))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: MemoryPressureException) {
+                    throw e
+                } catch (_: Throwable) {
+                    ""
+                }
+                val secondClean = second.isNotBlank() && !hasRepetitionLoop(second) && !hasCjkLeak(second)
+                when {
+                    secondClean -> second
+                    first.isBlank() && second.isNotBlank() -> second
+                    hasCjkLeak(first) && second.isNotBlank() && !hasCjkLeak(second) -> second
+                    hasRepetitionLoop(first) && second.isNotBlank() && !hasRepetitionLoop(second) -> second
+                    else -> first
+                }
+            }
+            check(finalRu.isNotBlank()) { "TranslateGemma4 Sub вернула пустой перевод" }
+            if (!hasCjkLeak(finalRu) && !hasRepetitionLoop(finalRu)) {
+                val cleanSrc = sanitizeGemma4SubText(bubble.original).take(GEMMA4_SUB_HISTORY_ITEM_MAX_CHARS)
+                val cleanRu = sanitizeGemma4SubText(finalRu).take(GEMMA4_SUB_HISTORY_ITEM_MAX_CHARS)
+                if (cleanSrc.isNotEmpty() && cleanRu.isNotEmpty()) {
+                    history.add(cleanSrc to cleanRu)
+                    while (history.size > GEMMA4_SUB_MAX_HISTORY_PAIRS) {
+                        history.removeAt(0)
+                    }
                 }
             }
             results.add(bubble.copy(ru = finalRu))
@@ -633,6 +906,19 @@ internal object Batch {
         generate: (List<SpeechBubble>) -> String
     ): List<SpeechBubble> {
         if (bubbles.isEmpty()) return emptyList()
+        val translatable = bubbles.filter { isTranslatableBubbleText(it.original) }
+        if (translatable.isEmpty()) {
+            return bubbles.map { it.copy(ru = it.original.trim()) }
+        }
+        val translatedMap = translateTranslatableBatch(translatable, retryGenerate, generate).associateBy { it.id }
+        return bubbles.map { b -> translatedMap[b.id] ?: b.copy(ru = b.original.trim()) }
+    }
+
+    private fun translateTranslatableBatch(
+        bubbles: List<SpeechBubble>,
+        retryGenerate: ((List<SpeechBubble>) -> String)?,
+        generate: (List<SpeechBubble>) -> String
+    ): List<SpeechBubble> {
         val reply = generate(bubbles)
         val initial = try {
             parse(reply, bubbles)

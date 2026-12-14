@@ -110,7 +110,7 @@ data class PrefetchStatus(
     val totalPages: Int = 0
 )
 
-enum class ModelFamily { OCR, HYMT, HYMT_7B, PLAMO3, GEMMA4 }
+enum class ModelFamily { OCR, HYMT, HYMT_7B, PLAMO3, GEMMA4_SUB }
 
 data class AiModelSpec(
     val id: String,
@@ -147,9 +147,9 @@ internal class Bundle(
 
 /** Migrate legacy profile IDs from older installs cleanly to the new catalog. */
 fun normalizeProfile(id: String): String = when (id) {
-    "fast", "litert_gemma4_e4b", "litert_gemma4_e2b",
+    "fast", "gemma4_sub_e4b",
     "plamo3_2b", "hymt3_7b", "litert_hymt3", "hymt3" -> id
-    "litert_qwen35_4b", "gemma" -> "litert_gemma4_e2b"
+    "litert_gemma4_e4b", "litert_gemma4_e2b", "litert_qwen35_4b", "gemma" -> "litert_hymt3"
     "qwen", "qwen35_2b", "qwen35_4b", "qwen35_abliterated" -> "plamo3_2b"
     "hymt2", "nllb" -> "hymt3"
     "litert_hymt2", "litert_qwen35_2b" -> "litert_hymt3"
@@ -158,8 +158,7 @@ fun normalizeProfile(id: String): String = when (id) {
 
 /** Ordered list of selectable translation profiles (UI + validation). */
 val translatorProfiles: List<String> = listOf(
-    "litert_gemma4_e4b",
-    "litert_gemma4_e2b",
+    "gemma4_sub_e4b",
     "plamo3_2b",
     "hymt3_7b",
     "litert_hymt3",
@@ -201,37 +200,24 @@ internal val manifest: Map<String, Bundle> = listOf(
     ),
     Bundle(
         AiModelSpec(
-            id = "litert_gemma4_e4b",
-            name = "Gemma 4 · E4B (GPU LiteRT)",
-            bytes = 3_659_530_240L,
-            kind = "LiteRT-LM · GPU/CPU",
+            id = "gemma4_sub_e4b",
+            name = "TranslateGemma4 Sub · E4B",
+            bytes = 5_126_307_008L,
+            kind = "GGUF Q4_K_XL · GPU/CPU",
             minRamGb = 10.0,
-            estRamGb = 3.5,
-            note = "Флагманский быстрый GPU · 12–16 ГБ",
+            estRamGb = 4.8,
+            note = "Живой диалог SubWave · EN 4.8/5 · JA 4.4/5 · 12–16 ГБ",
             isTranslator = true,
-            isLiteRt = true,
-            family = ModelFamily.GEMMA4
+            isLiteRt = false,
+            family = ModelFamily.GEMMA4_SUB
         ),
-        "litert-community/gemma-4-E4B-it-litert-lm",
-        "f254b5ba6e36f7d89cc7892e268e9877bc20f0a0",
-        ModelFile("gemma-4-E4B-it.litertlm", 3_659_530_240L, "0b2a8980ce155fd97673d8e820b4d29d9c7d99b8fa6806f425d969b145bd52e0")
-    ),
-    Bundle(
-        AiModelSpec(
-            id = "litert_gemma4_e2b",
-            name = "Gemma 4 · E2B (GPU LiteRT)",
-            bytes = 2_588_147_712L,
-            kind = "LiteRT-LM · GPU/CPU",
-            minRamGb = 7.5,
-            estRamGb = 2.1,
-            note = "Быстрый GPU для 8 ГБ · 3.50/5",
-            isTranslator = true,
-            isLiteRt = true,
-            family = ModelFamily.GEMMA4
-        ),
-        "litert-community/gemma-4-E2B-it-litert-lm",
-        "0cf3bf1bda4b23e529296ca85ea8ba97807e027c",
-        ModelFile("gemma-4-E2B-it.litertlm", 2_588_147_712L, "181938105e0eefd105961417e8da75903eacda102c4fce9ce90f50b97139a63c")
+        "17slever17/translate-gemma-4-sub-e4b-GGUF",
+        "10d94e65ab684c0a6d22f3417604b6a7999aff3d",
+        ModelFile(
+            "translate_gemma4_sub-E4B-Q4_K_XL.gguf",
+            5_126_307_008L,
+            "0b3d302f371fefa42945371635cbb2355a74c1c8a5ecf80670b21ccf421027d9"
+        )
     ),
     Bundle(
         AiModelSpec(

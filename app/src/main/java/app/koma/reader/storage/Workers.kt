@@ -71,26 +71,30 @@ internal class ProgressThrottle(
     private val notifIntervalMs: Long = NOTIF_PROGRESS_THROTTLE_MS
 ) {
     private var lastState: String? = null
-    private var lastDetail: String? = null
+    private var lastStageKey: String? = null
     private var lastProgress: Float = 0f
     private var hasDbWrite = false
     private var hasNotif = false
     private var lastDbAtMs = 0L
     private var lastNotifAtMs = 0L
 
+    private fun stageKey(detail: String?): String? =
+        detail?.substringBefore(" ·")?.trim()?.takeIf { it.isNotEmpty() }
+
     fun evaluate(state: String, value: Float, detail: String?, nowMs: Long): ThrottleDecision {
         val stateChanged = state != lastState
         val effectiveValue = if (!stateChanged && value < lastProgress) lastProgress else value
-        val detailChanged = detail != null && detail != lastDetail
+        val nextStageKey = stageKey(detail)
+        val stageChanged = nextStageKey != null && nextStageKey != lastStageKey
         val boundary = effectiveValue <= 0f || effectiveValue >= 1f
-        val force = stateChanged || detailChanged || boundary
+        val force = stateChanged || stageChanged || boundary
 
         lastProgress = effectiveValue
         if (stateChanged) {
             lastState = state
-            lastDetail = detail
-        } else if (detail != null) {
-            lastDetail = detail
+            lastStageKey = nextStageKey
+        } else if (nextStageKey != null) {
+            lastStageKey = nextStageKey
         }
 
         val writeDb = force || !hasDbWrite || (nowMs - lastDbAtMs) >= dbIntervalMs
@@ -122,6 +126,18 @@ internal data class QueueEvaluation(
     val hasNetworkBlocked: Boolean,
     val hasChargingBlocked: Boolean
 )
+
+internal fun buildTaskLiveInfo(
+    state: String,
+    progress: Float,
+    detail: String?,
+    indeterminate: Boolean
+): TaskLiveInfo {
+    val fallback = if (state == "TRANSLATING") "Перевод…" else "Скачивание…"
+    val text = detail?.trim().takeUnless { it.isNullOrEmpty() } ?: fallback
+    val isIndeterminate = indeterminate || (state == "TRANSLATING" && progress <= 0f)
+    return TaskLiveInfo(text = text, indeterminate = isIndeterminate)
+}
 
 internal fun isTaskWaitingForCharger(
     task: DownloadTask,
@@ -479,15 +495,23 @@ internal class ChapterNotifications(private val context: Context) {
         label: String,
         translating: Boolean,
         progress: Float,
-        detail: String? = null
+        detail: String? = null,
+        subText: String? = null,
+        expandedText: String? = null
     ): ForegroundInfo {
         ensureDownloadsChannel()
         val percent = (progress * 100).roundToInt().coerceIn(0, 100)
         val action = if (translating) "Перевод" else "Скачивание"
         val text = detail?.takeIf { it.isNotBlank() } ?: "$action · $percent %"
-        val notification: Notification = build(DOWNLOADS, android.R.drawable.stat_sys_download, label)
-            .setOngoing(true).setContentText(text)
-            .setProgress(100, percent, false).build()
+        val builder = build(DOWNLOADS, android.R.drawable.stat_sys_download, label)
+            .setOngoing(true)
+            .setContentText(text)
+            .setProgress(100, percent, false)
+        subText?.takeIf { it.isNotBlank() }?.let { builder.setSubText(it) }
+        expandedText?.takeIf { it.isNotBlank() }?.let {
+            builder.setStyle(NotificationCompat.BigTextStyle().bigText(it))
+        }
+        val notification: Notification = builder.build()
         return if (Build.VERSION.SDK_INT >= 29)
             ForegroundInfo(id, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
         else ForegroundInfo(id, notification)
@@ -605,11 +629,19 @@ class DownloadAndTranslateWorker(app: Context, params: WorkerParameters) : Corou
                         val chapter = task.chapter
                         val mangaTitle = dao.item("${chapter.sourceId}:${chapter.mangaId}")?.manga?.title ?: chapter.title
                         val label = "$mangaTitle · Гл. ${chapter.number.toString().removeSuffix(".0")}"
+                        val pendingOthers = (dao.taskList().count { it.state != "PAUSED" && it.state != "ERROR" } - 1).coerceAtLeast(0)
                         var lastProgress = task.progress
                         val showLock = Mutex()
                         val throttle = ProgressThrottle()
 
-                        suspend fun show(state: String, value: Float, detail: String? = null) {
+                        suspend fun show(
+                            state: String,
+                            value: Float,
+                            detail: String? = null,
+                            subText: String? = null,
+                            expandedText: String? = null,
+                            indeterminate: Boolean = false
+                        ) {
                             currentCoroutineContext().ensureActive()
                             showLock.withLock {
                                 currentCoroutineContext().ensureActive()
@@ -621,13 +653,24 @@ class DownloadAndTranslateWorker(app: Context, params: WorkerParameters) : Corou
                                         throw CancellationException("Task paused or replaced")
                                     }
                                 }
+                                storage.updateTaskLiveInfo(
+                                    task.key,
+                                    buildTaskLiveInfo(state, decision.progress, detail, indeterminate)
+                                )
                                 if (decision.notify) {
+                                    val fullSub = when {
+                                        subText.isNullOrBlank() && pendingOthers > 0 -> "Ещё $pendingOthers в очереди"
+                                        !subText.isNullOrBlank() && pendingOthers > 0 -> "$subText · +$pendingOthers в очереди"
+                                        else -> subText
+                                    }
                                     val info = notices.progress(
-                                        QUEUE_NOTIF_ID,
-                                        label,
-                                        state == "TRANSLATING",
-                                        decision.progress,
-                                        detail
+                                        id = QUEUE_NOTIF_ID,
+                                        label = label,
+                                        translating = state == "TRANSLATING",
+                                        progress = decision.progress,
+                                        detail = detail,
+                                        subText = fullSub,
+                                        expandedText = expandedText
                                     )
                                     if (!foregroundBlocked) {
                                         try {
@@ -712,6 +755,7 @@ class DownloadAndTranslateWorker(app: Context, params: WorkerParameters) : Corou
                             }
                         } finally {
                             taskJob.cancel()
+                            storage.clearTaskLiveInfo(task.key)
                             jobs.clearActiveTask(task.key, task.request)
                         }
                     }
@@ -734,34 +778,35 @@ class DownloadAndTranslateWorker(app: Context, params: WorkerParameters) : Corou
         task: DownloadTask,
         storage: Storage,
         dao: KomaDao,
-        show: suspend (state: String, value: Float, detail: String?) -> Unit
+        show: suspend (state: String, value: Float, detail: String?, subText: String?, expandedText: String?, indeterminate: Boolean) -> Unit
     ): TaskOutcome {
         val chapter = task.chapter
         val alreadyStored = storage.local.file(chapter) != null
 
         if (!alreadyStored) {
-            val downloadWeight = if (task.translate) 0.5f else 1f
-            show("DOWNLOADING", 0f, "Скачивание главы…")
-            storage.store(chapter) { frac ->
-                show("DOWNLOADING", frac * downloadWeight, null)
+            val dlSub = "Скачивание"
+            show("DOWNLOADING", 0f, "Получаем список страниц…", dlSub, null, true)
+            storage.store(chapter) { done, total ->
+                val frac = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else 1f
+                show("DOWNLOADING", frac, "Скачивание · $done / $total стр.", dlSub, null, false)
             }
             if (!task.translate) {
                 dao.removeTask(task.key, task.request)
                 return TaskOutcome.COMPLETED
             }
-            // Persist downloaded progress and yield back to the queue loop so any other
-            // undownloaded chapters download first before heavy OCR/LLM translation starts.
-            if (dao.advance(task.key, task.request, "QUEUED", 0.5f, null) == 0) {
+            // Persist downloaded state (resetting progress to 0% for the upcoming translation phase)
+            // and yield back to the queue loop so any other undownloaded chapters download first.
+            if (dao.advance(task.key, task.request, "QUEUED", 0f, null) == 0) {
                 throw CancellationException("Task paused or replaced")
             }
-            val postDownload = task.copy(progress = 0.5f, state = "QUEUED")
+            val postDownload = task.copy(progress = 0f, state = "QUEUED")
             if (storage.isTaskWaitingForCharger(postDownload)) {
                 return TaskOutcome.DEFER_CHARGING
             }
             return TaskOutcome.DOWNLOADED
         }
 
-        if (!task.translate) {
+        if (!task.translate || chapter.language.equals("ru", ignoreCase = true)) {
             dao.removeTask(task.key, task.request)
             return TaskOutcome.COMPLETED
         }
@@ -770,10 +815,18 @@ class DownloadAndTranslateWorker(app: Context, params: WorkerParameters) : Corou
             return TaskOutcome.DEFER_CHARGING
         }
 
+        show("TRANSLATING", 0f, "Получаем список страниц…", "Перевод", null, true)
         val pages = storage.pages(chapter)
-        show("TRANSLATING", 0.5f, "Подготовка перевода · ${pages.size} стр.")
-        storage.translateChapterStored(chapter, pages) { frac, detail ->
-            show("TRANSLATING", 0.5f + 0.5f * frac, detail)
+        show("TRANSLATING", 0f, "Подготовка перевода · ${pages.size} стр.", "Перевод", null, true)
+        storage.translateChapterStored(chapter, pages) { update ->
+            show(
+                "TRANSLATING",
+                update.progress,
+                update.detail,
+                update.subText,
+                update.expandedText,
+                update.indeterminate
+            )
         }
         dao.removeTask(task.key, task.request)
         return TaskOutcome.COMPLETED

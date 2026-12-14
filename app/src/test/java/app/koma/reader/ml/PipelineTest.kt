@@ -54,39 +54,49 @@ class PipelineTest {
             previousLines = listOf("前のセリフ" to "Предыдущая реплика")
         )
 
-        val gemma4Plan = Batch.plan(ModelFamily.GEMMA4, "ja", jaLines, ctx, isLiteRt = false)
-        assertTrue(gemma4Plan.prefix.startsWith("<|turn>system\n"))
-        assertTrue(gemma4Plan.prefix.endsWith("<turn|>\n"))
-        assertTrue(gemma4Plan.prefix.contains("シェリダン => Шеридан (муж.)"))
-        assertTrue(gemma4Plan.prefix.contains("Test Manga"))
-        assertTrue(gemma4Plan.prefix.contains("""{"id":0,"ru":"""))
-        assertTrue(gemma4Plan.prefix.contains("Preserve exact numbers, time units, negations"))
-        assertTrue(gemma4Plan.prefix.contains("never add profanity that is not in the source"))
-        assertFalse(gemma4Plan.prefix.contains("たった30秒"))
-        assertFalse(gemma4Plan.prefix.contains("マジでやべぇな"))
-        assertTrue(gemma4Plan.prefix.contains("勝手に行くなよ"))
-        assertEquals(0.38f, gemma4Plan.sampling.temp, 1e-4f)
-        assertEquals(0.85f, gemma4Plan.sampling.topP, 1e-4f)
-        assertEquals(1.03f, gemma4Plan.sampling.repeatPenalty, 1e-4f)
-        assertEquals(0.05f, gemma4Plan.sampling.minP, 1e-4f)
-        assertEquals(20, gemma4Plan.sampling.topK)
-        assertTrue(gemma4Plan.dynamic.startsWith("<|turn>user\n"))
-        assertTrue(gemma4Plan.dynamic.endsWith("<|turn>model\n<|channel>thought\n<channel|>"))
-        assertTrue(gemma4Plan.dynamic.contains("前のセリフ -> Предыдущая реплика"))
-        assertFalse(gemma4Plan.dynamic.contains("<script>"))
-        assertTrue(gemma4Plan.dynamic.contains("\\u003cscript>"))
+        val gemmaSubPlan = Batch.plan(ModelFamily.GEMMA4_SUB, "ja", jaLines, ctx, isLiteRt = false)
+        assertTrue(gemmaSubPlan.prefix.startsWith("<|turn>system\n"))
+        assertTrue(gemmaSubPlan.prefix.endsWith("<turn|>\n"))
+        assertFalse(gemmaSubPlan.prefix.contains("<bos>"))
+        assertFalse(gemmaSubPlan.prefix.contains("<|think|>"))
+        assertTrue(gemmaSubPlan.prefix.contains("TASK: Translate Japanese subtitles into Russian."))
+        assertTrue(gemmaSubPlan.prefix.contains("シェリダン => Шеридан (муж.)"))
+        assertTrue(gemmaSubPlan.prefix.contains("Test Manga"))
+        assertTrue(gemmaSubPlan.prefix.contains("STYLE: friendly."))
+        assertEquals("", gemmaSubPlan.grammar)
+        assertEquals(0.15f, gemmaSubPlan.sampling.temp, 1e-4f)
+        assertEquals(0.85f, gemmaSubPlan.sampling.topP, 1e-4f)
+        assertEquals(1.02f, gemmaSubPlan.sampling.repeatPenalty, 1e-4f)
+        assertEquals(0.05f, gemmaSubPlan.sampling.minP, 1e-4f)
+        assertEquals(20, gemmaSubPlan.sampling.topK)
+        assertEquals(160, gemmaSubPlan.sampling.maxTokens)
+        assertEquals(42, gemmaSubPlan.sampling.seed)
+        assertTrue(gemmaSubPlan.dynamic.startsWith("<|turn>user\n"))
+        assertTrue(gemmaSubPlan.dynamic.endsWith("<turn|>\n<|turn>model\n"))
+        assertFalse(gemmaSubPlan.dynamic.contains("<|channel>thought"))
+        assertTrue(gemmaSubPlan.dynamic.contains("[PREVIOUS_SOURCE]\n前のセリフ"))
+        assertTrue(gemmaSubPlan.dynamic.contains("[PREVIOUS_TRANSLATION]\nПредыдущая реплика"))
+        assertTrue(gemmaSubPlan.dynamic.contains("[CURRENT_SOURCE]\nその時間"))
 
         val hymtPlan = Batch.plan(ModelFamily.HYMT, "ja", jaLines, ctx, isLiteRt = false)
         assertTrue(hymtPlan.prefix.startsWith(Batch.HY_BOS))
         assertTrue(hymtPlan.prefix.endsWith(Batch.HY_SYS_END))
         assertFalse(hymtPlan.prefix.contains("You are a skilled Russian manga localization translator"))
         assertTrue(hymtPlan.prefix.contains("Translate manga speech bubbles from Japanese"))
-        assertTrue(hymtPlan.prefix.length < gemma4Plan.prefix.length)
+        assertTrue(hymtPlan.prefix.contains("シェリダン => Шеридан (муж.)"))
+        assertTrue(hymtPlan.prefix.contains("Test Manga"))
+        assertTrue(hymtPlan.prefix.contains("""{"id":0,"ru":"""))
+        assertTrue(hymtPlan.prefix.contains("Preserve exact numbers, time units, negations"))
+        assertTrue(hymtPlan.prefix.contains("never add profanity that is not in the source"))
+        assertTrue(hymtPlan.prefix.contains("勝手に行くなよ"))
         assertEquals(0.35f, hymtPlan.sampling.temp, 1e-4f)
         assertEquals(0.60f, hymtPlan.sampling.topP, 1e-4f)
         assertEquals(1.03f, hymtPlan.sampling.repeatPenalty, 1e-4f)
         assertTrue(hymtPlan.dynamic.startsWith(Batch.HY_USER))
         assertTrue(hymtPlan.dynamic.endsWith(Batch.HY_ASSISTANT))
+        assertTrue(hymtPlan.dynamic.contains("前のセリフ -> Предыдущая реплика"))
+        assertFalse(hymtPlan.dynamic.contains("<script>"))
+        assertTrue(hymtPlan.dynamic.contains("\\u003cscript>"))
         assertTrue(hymtPlan.prefix.contains('\uFF5C'))
         assertTrue(hymtPlan.prefix.contains('\u2581'))
 
@@ -109,18 +119,18 @@ class PipelineTest {
         assertTrue(litePlan.jsonSchema.contains("\"minItems\":2"))
         assertTrue(litePlan.jsonSchema.contains("\"maxItems\":2"))
 
-        val gemmaRetryPlan = Batch.plan(
-            ModelFamily.GEMMA4, "ja", jaLines, ctx, isLiteRt = true,
+        val liteRetryPlan = Batch.plan(
+            ModelFamily.HYMT, "ja", jaLines, ctx, isLiteRt = true,
             repeatPenaltyBoost = 0.12f, tempBoost = 0.10f,
             presencePenaltyBoost = 0.25f, frequencyPenaltyBoost = 0.15f, seed = 1337
         )
-        assertFalse(gemmaRetryPlan.prefix.contains("<|turn>"))
-        assertFalse(gemmaRetryPlan.dynamic.contains("<|channel>"))
-        assertEquals(0.48f, gemmaRetryPlan.sampling.temp, 1e-4f)
-        assertEquals(1.15f, gemmaRetryPlan.sampling.repeatPenalty, 1e-4f)
-        assertEquals(0.25f, gemmaRetryPlan.sampling.presencePenalty, 1e-4f)
-        assertEquals(0.15f, gemmaRetryPlan.sampling.frequencyPenalty, 1e-4f)
-        assertEquals(1337, gemmaRetryPlan.sampling.seed)
+        assertFalse(liteRetryPlan.prefix.contains("<|turn>"))
+        assertFalse(liteRetryPlan.dynamic.contains("<|channel>"))
+        assertEquals(0.45f, liteRetryPlan.sampling.temp, 1e-4f)
+        assertEquals(1.15f, liteRetryPlan.sampling.repeatPenalty, 1e-4f)
+        assertEquals(0.25f, liteRetryPlan.sampling.presencePenalty, 1e-4f)
+        assertEquals(0.15f, liteRetryPlan.sampling.frequencyPenalty, 1e-4f)
+        assertEquals(1337, liteRetryPlan.sampling.seed)
 
         val plamoPlan = Batch.plan(ModelFamily.PLAMO3, "ja", jaLines, ctx, isLiteRt = false)
         assertEquals(Batch.PLAMO3_PREFIX, plamoPlan.prefix)
@@ -134,15 +144,16 @@ class PipelineTest {
         assertEquals("plamo3_2b", normalizeProfile("qwen35_2b"))
         assertEquals("plamo3_2b", normalizeProfile("qwen35_4b"))
         assertEquals("plamo3_2b", normalizeProfile("qwen35_abliterated"))
-        assertEquals("litert_gemma4_e2b", normalizeProfile("litert_qwen35_4b"))
-        assertEquals("litert_gemma4_e2b", normalizeProfile("gemma"))
+        assertEquals("litert_hymt3", normalizeProfile("litert_qwen35_4b"))
+        assertEquals("litert_hymt3", normalizeProfile("gemma"))
+        assertEquals("litert_hymt3", normalizeProfile("litert_gemma4_e4b"))
+        assertEquals("litert_hymt3", normalizeProfile("litert_gemma4_e2b"))
         assertEquals("hymt3", normalizeProfile("hymt2"))
         assertEquals("hymt3", normalizeProfile("nllb"))
         assertEquals("litert_hymt3", normalizeProfile("litert_hymt2"))
         assertEquals("litert_hymt3", normalizeProfile("litert_qwen35_2b"))
         assertEquals("fast", normalizeProfile("fast"))
-        assertEquals("litert_gemma4_e4b", normalizeProfile("litert_gemma4_e4b"))
-        assertEquals("litert_gemma4_e2b", normalizeProfile("litert_gemma4_e2b"))
+        assertEquals("gemma4_sub_e4b", normalizeProfile("gemma4_sub_e4b"))
         assertEquals("plamo3_2b", normalizeProfile("plamo3_2b"))
         assertEquals("hymt3_7b", normalizeProfile("hymt3_7b"))
         assertEquals("litert_hymt3", normalizeProfile("litert_hymt3"))
@@ -386,36 +397,29 @@ class PipelineTest {
     }
 
     @Test fun translationStatusStatesAndGemma4Routing() {
-        val missing = TranslationStatus.ModelMissing("litert_gemma4_e2b", "Gemma 4 · E2B (LiteRT)", 2_588_147_712L, 0)
-        val partial = TranslationStatus.ModelIncomplete("litert_gemma4_e2b", "Gemma 4 · E2B (LiteRT)", 67, 1_749_721_175L, 2_588_147_712L, 0)
-        val downloading = TranslationStatus.DownloadingModel("litert_gemma4_e2b", "Gemma 4 · E2B (LiteRT)", 67, 1_749_721_175L, 2_588_147_712L, 0)
-        val translating = TranslationStatus.Translating("Gemma 4 · E2B (LiteRT)", "GPU", 4, 24, 0, "Перевожу")
+        val missing = TranslationStatus.ModelMissing("gemma4_sub_e4b", "TranslateGemma4 Sub · E4B", 5_126_307_008L, 0)
+        val partial = TranslationStatus.ModelIncomplete("gemma4_sub_e4b", "TranslateGemma4 Sub · E4B", 67, 3_434_625_695L, 5_126_307_008L, 0)
+        val downloading = TranslationStatus.DownloadingModel("gemma4_sub_e4b", "TranslateGemma4 Sub · E4B", 67, 3_434_625_695L, 5_126_307_008L, 0)
+        val translating = TranslationStatus.Translating("TranslateGemma4 Sub · E4B", "Vulkan GPU", 4, 24, 0, "Перевожу")
         assertEquals(67, partial.percent)
         assertEquals(67, downloading.percent)
         assertEquals(24, translating.generatedTokens)
-        assertEquals("litert_gemma4_e2b", missing.profileId)
+        assertEquals("gemma4_sub_e4b", missing.profileId)
 
-        val gemmaSpec = modelSpecOrNull("litert_gemma4_e2b")
-        assertNotNull(gemmaSpec)
-        assertEquals(ModelFamily.GEMMA4, gemmaSpec!!.family)
-        assertTrue(gemmaSpec.isLiteRt)
-        assertTrue(gemmaSpec.isTranslator)
+        val gemmaSubSpec = modelSpecOrNull("gemma4_sub_e4b")
+        assertNotNull(gemmaSubSpec)
+        assertEquals(ModelFamily.GEMMA4_SUB, gemmaSubSpec!!.family)
+        assertFalse(gemmaSubSpec.isLiteRt)
+        assertTrue(gemmaSubSpec.isTranslator)
 
-        // LiteRT Gemma 4 receives plain-text prompt (no raw <|turn> tokens) + strict JSON Schema,
-        // and Batch.parse strips any leaked Gemma 4 <|channel>thought...<channel|> block cleanly.
-        val gemmaLitePlan = Batch.plan(ModelFamily.GEMMA4, "ja", lines, isLiteRt = true)
-        assertFalse(gemmaLitePlan.prefix.contains("<|turn>"))
-        assertFalse(gemmaLitePlan.dynamic.contains("<|channel>"))
-        assertEquals(0.38f, gemmaLitePlan.sampling.temp, 1e-4f)
-        assertEquals(1.03f, gemmaLitePlan.sampling.repeatPenalty, 1e-4f)
+        // Batch.parse strips any leaked <|channel>thought...<channel|> block cleanly.
         val leakedGemmaReply = "<|channel>thought\nplanning...\n<channel|>[{\"id\":7,\"ru\":\"Привет!\"},{\"id\":19,\"ru\":\"Хай!\"}]"
         assertEquals(listOf("Привет!", "Хай!"), Batch.parse(leakedGemmaReply, lines).map { it.ru })
 
-        // Proven GPU + CPU winners sit in exact catalog order; all removed Qwen3.5 / Hy-MT2 entries are gone.
+        // Proven GPU + CPU winners sit in exact catalog order; removed Gemma4 LiteRT / Qwen3.5 / Hy-MT2 entries are gone.
         assertEquals(
             listOf(
-                "litert_gemma4_e4b",
-                "litert_gemma4_e2b",
+                "gemma4_sub_e4b",
                 "plamo3_2b",
                 "hymt3_7b",
                 "litert_hymt3",
@@ -424,6 +428,8 @@ class PipelineTest {
             ),
             translatorProfiles
         )
+        assertNull(manifest["litert_gemma4_e4b"])
+        assertNull(manifest["litert_gemma4_e2b"])
         assertNull(manifest["litert_qwen35_4b"])
         assertNull(manifest["qwen35_4b"])
         assertNull(manifest["qwen35_2b"])
@@ -443,8 +449,7 @@ class PipelineTest {
             plamoBundle.files.single().sha256
         )
         assertEquals(ModelFamily.HYMT_7B, modelSpecOrNull("hymt3_7b")?.family)
-        assertTrue(modelSpecOrNull("litert_gemma4_e4b")?.isLiteRt == true)
-        assertTrue(modelSpecOrNull("litert_gemma4_e2b")?.isLiteRt == true)
+        assertTrue(modelSpecOrNull("litert_hymt3")?.isLiteRt == true)
     }
 
     @Test fun lifecycleGuardProtectsActiveWorkerFromBackgroundUnloadUntilExit() {
@@ -697,10 +702,10 @@ class PipelineTest {
     }
 
     @Test fun duplicateAdjacentBubbleGuardDetectsAndRecoversSplitSentenceCloneWithoutFalsePositives() {
-        // 1. Prompt rule explicitly instructs both Gemma4/Qwen and Hy-MT3 not to steal/repeat adjacent bubbles.
-        val gemmaPrompt = Batch.buildSystemPrompt("ja", TranslationContext(), ModelFamily.GEMMA4)
+        // 1. Prompt rule explicitly instructs Hy-MT3 7B and Hy-MT3 1.8B not to steal/repeat adjacent bubbles.
+        val hymt7bPrompt = Batch.buildSystemPrompt("ja", TranslationContext(), ModelFamily.HYMT_7B)
         val hymtPrompt = Batch.buildSystemPrompt("ja", TranslationContext(), ModelFamily.HYMT)
-        assertTrue(gemmaPrompt.contains("without stealing or repeating the next bubble's words"))
+        assertTrue(hymt7bPrompt.contains("without stealing or repeating the next bubble's words"))
         assertTrue(hymtPrompt.contains("without stealing or repeating the next bubble's words"))
 
         // 2. Exact Henkyou Ch.1 p.1 Gemma 4 E4B failure: distinct split-sentence boxes produced cloned Russian.
@@ -923,19 +928,23 @@ class PipelineTest {
             // Orphaned legacy model dirs (removed from manifest):
             putDummy("qwen35_4b", "Qwen3.5-4B-Q4_K_M.gguf", 1024)
             putDummy("litert_qwen35_4b", "Qwen3.5-4B.litertlm", 2048)
+            putDummy("litert_gemma4_e4b", "gemma-4-E4B-it.litertlm", 1536)
+            putDummy("litert_gemma4_e2b", "gemma-4-E2B-it.litertlm", 768)
             putDummy("hymt2", "Hy-MT2-1.8B.gguf", 512)
             // Active manifest dirs (MUST be preserved!):
             val keepPlamo = putDummy("plamo3_2b", "plamo-3-translate-2b-Q4_K_M.gguf", 4096)
-            val keepGemma = putDummy("litert_gemma4_e4b", "gemma-4-E4B-it.litertlm", 3072)
+            val keepGemmaSub = putDummy("gemma4_sub_e4b", "translate_gemma4_sub-E4B-Q4_K_XL.gguf", 3072)
             val keepDetector = putDummy("detector", "comic-text-detector.onnx", 256)
 
             val freed = ModelManager.pruneRemovedModels(tempRoot)
-            assertEquals(1024L + 2048L + 512L, freed)
+            assertEquals(1024L + 2048L + 1536L + 768L + 512L, freed)
             assertFalse(File(tempRoot, "qwen35_4b").exists())
             assertFalse(File(tempRoot, "litert_qwen35_4b").exists())
+            assertFalse(File(tempRoot, "litert_gemma4_e4b").exists())
+            assertFalse(File(tempRoot, "litert_gemma4_e2b").exists())
             assertFalse(File(tempRoot, "hymt2").exists())
             assertTrue(keepPlamo.exists() && keepPlamo.length() == 4096L)
-            assertTrue(keepGemma.exists() && keepGemma.length() == 3072L)
+            assertTrue(keepGemmaSub.exists() && keepGemmaSub.length() == 3072L)
             assertTrue(keepDetector.exists() && keepDetector.length() == 256L)
 
             // Second call is idempotent -> 0 bytes freed.
@@ -1536,5 +1545,159 @@ class PipelineTest {
         } finally {
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun directMlKitBubblesMergeSameBubbleClampNeighborPaddingAndDeduplicateTiles() {
+        val blocks = listOf(
+            // Two tightly stacked blocks inside the SAME speech bubble -> should merge into 1 bubble.
+            OcrTextBlock(
+                box = Box(100, 100, 260, 130),
+                lines = listOf(OcrTextLine("WAIT A", Box(100, 100, 260, 130)))
+            ),
+            OcrTextBlock(
+                box = Box(110, 138, 250, 168),
+                lines = listOf(OcrTextLine("SECOND!", Box(110, 138, 250, 168)))
+            ),
+            // Duplicate of the first block from an overlapping webtoon tile -> should be deduplicated.
+            OcrTextBlock(
+                box = Box(102, 101, 259, 131),
+                lines = listOf(OcrTextLine("WAIT A", Box(102, 101, 259, 131)))
+            ),
+            // Closely neighboring right bubble (only 12px horizontal gap) -> must stay separate & non-overlapping after pad.
+            OcrTextBlock(
+                box = Box(272, 105, 420, 165),
+                lines = listOf(
+                    OcrTextLine("WHO ARE", Box(272, 105, 420, 132)),
+                    OcrTextLine("YOU?!", Box(290, 136, 400, 165))
+                )
+            ),
+            // Isolated noise punctuation -> dropped.
+            OcrTextBlock(
+                box = Box(600, 600, 610, 614),
+                lines = listOf(OcrTextLine(".", Box(600, 600, 610, 614)))
+            )
+        )
+
+        val bubbles = buildMlKitDirectBubbles(blocks, pageWidth = 1000, pageHeight = 1400, language = "en")
+        assertEquals(2, bubbles.size)
+        assertEquals("Wait a second!", bubbles[0].text)
+        assertEquals("Who are you?!", bubbles[1].text)
+        // Clamped padding guarantees zero overlap between the two adjacent bubbles.
+        assertEquals(0, bubbles[0].box.intersectionArea(bubbles[1].box))
+        assertTrue(bubbles[0].box.x1 <= bubbles[1].box.x0)
+    }
+
+    @Test
+    fun onnxExecPolicyAvoidsLittleCoreStarvationWhenCoolInBackground() {
+        // Cool foreground: full perf threads, default priority (0).
+        val fgCool = Onnx.resolveExecPolicy(perfCores = 4, backgroundEco = false, thermalStatus = 0)
+        assertEquals(4, fgCool.threads)
+        assertEquals(0, fgCool.threadPriority)
+
+        // Cool background (Pixel at 49C, Thermal Status 0): 4 threads, gentle priority +4 (NOT +10 bg cgroup!).
+        val bgCool = Onnx.resolveExecPolicy(perfCores = 4, backgroundEco = true, thermalStatus = 0)
+        assertTrue(bgCool.threads >= 3)
+        assertTrue(bgCool.threadPriority in 1..6)
+
+        // Moderate/Severe background: throttles down to 1-2 threads and THREAD_PRIORITY_BACKGROUND (+10).
+        val bgMod = Onnx.resolveExecPolicy(perfCores = 4, backgroundEco = true, thermalStatus = 2)
+        assertEquals(2, bgMod.threads)
+        assertEquals(10, bgMod.threadPriority)
+
+        val bgSev = Onnx.resolveExecPolicy(perfCores = 4, backgroundEco = true, thermalStatus = 3)
+        assertEquals(1, bgSev.threads)
+        assertEquals(10, bgSev.threadPriority)
+    }
+
+    @Test
+    fun directMlKitFiltersSfxKatakanaNoiseAndPageNumbersWhilePreservingShortRealBubbles() {
+        val blocks = listOf(
+            // Real 1-line colored bubble ("DAMN..."), solid bg, normal conf, straight angle -> KEEP.
+            OcrTextBlock(
+                box = Box(200, 60, 270, 80),
+                lines = listOf(OcrTextLine("DAMN...", Box(200, 60, 270, 80), confidence = 0.67f, angle = 0f)),
+                bgUniformity = 1.0f
+            ),
+            // Real bubble whose trailing punctuation line has low confidence -> MUST merge before noise filter!
+            OcrTextBlock(
+                box = Box(460, 1085, 536, 1170),
+                lines = listOf(
+                    OcrTextLine("WHAT'RE", Box(462, 1085, 536, 1126), confidence = 0.73f, angle = 0f),
+                    OcrTextLine("DOING", Box(470, 1135, 530, 1152), confidence = 0.73f, angle = 0f)
+                ),
+                bgUniformity = 1.0f
+            ),
+            OcrTextBlock(
+                box = Box(492, 1158, 512, 1176),
+                lines = listOf(OcrTextLine("?!", Box(492, 1158, 512, 1176), confidence = 0.44f, angle = 0f)),
+                bgUniformity = 1.0f
+            ),
+            // Tilted standalone SFX ("SHUDDER", 14.8 deg) -> DROP.
+            OcrTextBlock(
+                box = Box(630, 838, 720, 882),
+                lines = listOf(OcrTextLine("SHUDDER", Box(630, 838, 720, 882), confidence = 0.57f, angle = 14.8f)),
+                bgUniformity = 0.77f
+            ),
+            // Low-confidence SFX on busy art ("VZZT", 0.34) -> DROP.
+            OcrTextBlock(
+                box = Box(163, 1490, 248, 1540),
+                lines = listOf(OcrTextLine("VZZT", Box(163, 1490, 248, 1540), confidence = 0.34f, angle = -12.8f)),
+                bgUniformity = 0.38f
+            ),
+            // Vertical katakana misread ("Kk", 89.4 deg, 0.39) -> DROP.
+            OcrTextBlock(
+                box = Box(562, 1299, 631, 1466),
+                lines = listOf(OcrTextLine("Kk", Box(562, 1299, 631, 1466), confidence = 0.39f, angle = 89.4f)),
+                bgUniformity = 0.88f
+            ),
+            // Short noisy SFX on busy art ("HAA", unif=0.42, conf=0.55) -> DROP.
+            OcrTextBlock(
+                box = Box(580, 612, 605, 626),
+                lines = listOf(OcrTextLine("HAA", Box(580, 612, 605, 626), confidence = 0.55f, angle = 0f)),
+                bgUniformity = 0.42f
+            ),
+            // Bottom-margin page number ("72") -> DROP.
+            OcrTextBlock(
+                box = Box(900, 1520, 930, 1540),
+                lines = listOf(OcrTextLine("72", Box(900, 1520, 930, 1540), confidence = 0.92f, angle = 0f)),
+                bgUniformity = 1.0f
+            ),
+            // Isolated single-letter art stroke ("p") -> DROP.
+            OcrTextBlock(
+                box = Box(820, 420, 845, 434),
+                lines = listOf(OcrTextLine("p", Box(820, 420, 845, 434), confidence = 0.72f, angle = 0f)),
+                bgUniformity = 0.90f
+            )
+        )
+
+        val bubbles = buildMlKitDirectBubbles(blocks, pageWidth = 1115, pageHeight = 1600, language = "en")
+        assertEquals(listOf("Damn...", "What're doing ?!"), bubbles.map { it.text })
+    }
+
+    @Test
+    fun batchTranslationSkipsNonTranslatablePunctuationAndNumbers() {
+        val bubbles = listOf(
+            SpeechBubble(0, 0f, 0f, 0.2f, 0.2f, -1, "..."),
+            SpeechBubble(1, 0.2f, 0f, 0.5f, 0.2f, -1, "Wait!"),
+            SpeechBubble(2, 0.5f, 0f, 0.7f, 0.2f, -1, "1868"),
+            SpeechBubble(3, 0.7f, 0f, 0.9f, 0.2f, -1, "?!")
+        )
+        var plamoCalls = 0
+        val plamoOut = Batch.translatePlamo3("en", bubbles) { _, _ ->
+            plamoCalls++
+            "Подожди!"
+        }
+        assertEquals(1, plamoCalls)
+        assertEquals(listOf("...", "Подожди!", "1868", "?!"), plamoOut.map { it.ru })
+
+        var batchCalls = 0
+        val batchOut = Batch.translate(bubbles, retryGenerate = null) { batch ->
+            batchCalls++
+            assertEquals(listOf(1), batch.map { it.id })
+            """[{"id":1,"ru":"Постой!"}]"""
+        }
+        assertEquals(1, batchCalls)
+        assertEquals(listOf("...", "Постой!", "1868", "?!"), batchOut.map { it.ru })
     }
 }

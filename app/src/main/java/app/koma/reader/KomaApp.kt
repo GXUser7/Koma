@@ -259,6 +259,7 @@ class ReaderSessionController(
         activeProfile = normalizedProfile
         activeReaderSession.set(chapter to pages)
         readerClosedDuringHandoff = false
+        translator.onReaderTranslationActive()
         val rev = if (forceImmediate) readerRevision.incrementAndGet() else readerRevision.get()
         readerPrefetch.request(
             demand = ReaderPrefetchCore.Demand(
@@ -302,6 +303,8 @@ class ReaderSessionController(
         if (closingReader) {
             activeReaderSession.set(null)
             translator.onReaderClosed()
+        } else {
+            translator.onReaderTranslationInactive()
         }
         if (handoffActive) {
             finishBackgroundHandoff(stopPrefetch = false)
@@ -454,7 +457,8 @@ data class Preferences(
     val priority: List<String> = listOf("remanga", "mangadex"),
     val mirrors: Map<String, String> = emptyMap(),
     val mode: Int = 0,
-    val cols: Int = 3
+    val cols: Int = 3,
+    val chaptersNewest: Boolean = true
 )
 
 private val Context.store by preferencesDataStore("koma")
@@ -571,6 +575,8 @@ class KomaApp : Application(), StorageHost, SingletonImageLoader.Factory {
     }
 
     suspend fun change(block: (Preferences) -> Preferences) {
+        var profileChanged = false
+        var nextProfile = ""
         store.edit { data ->
             val old = prefs.value
             val next = block(old).let { it.copy(profile = normalizeProfile(it.profile)) }
@@ -581,6 +587,13 @@ class KomaApp : Application(), StorageHost, SingletonImageLoader.Factory {
             }
             data[options] = json.encodeToString(next)
             prefs.value = next
+            if (next.profile != old.profile) {
+                profileChanged = true
+                nextProfile = next.profile
+            }
+        }
+        if (profileChanged && translator.hasWarmEngine() && translator.loadedProfile.value != nextProfile) {
+            translator.unloadIfIdle()
         }
     }
 

@@ -77,11 +77,68 @@ fun Details(m: Manga) {
     }
 }
 
+internal enum class DetailsAction {
+    LIBRARY,
+    FOLLOW,
+    AUTO_RU
+}
+
+internal fun isRussianLanguage(language: String?): Boolean {
+    val normalized = language?.trim()?.lowercase()?.substringBefore('-')?.substringBefore('_')
+    return normalized == "ru"
+}
+
+internal fun resolveSelectedLanguage(
+    explicitLang: String,
+    chapterLanguages: List<String>,
+    lastReadChapterLanguage: String?
+): String {
+    if (explicitLang.isNotBlank()) return explicitLang
+    if (!lastReadChapterLanguage.isNullOrBlank()) return lastReadChapterLanguage
+    return listOf("ru", "en", "ja", "ko", "zh").firstNotNullOfOrNull { pref ->
+        chapterLanguages.firstOrNull { it.equals(pref, ignoreCase = true) }
+    } ?: chapterLanguages.firstOrNull().orEmpty()
+}
+
+internal fun shouldShowAutoRu(
+    selectedLanguage: String,
+    availableLanguages: List<String>,
+    sourceLanguage: String?
+): Boolean {
+    if (selectedLanguage.isNotBlank()) {
+        return !isRussianLanguage(selectedLanguage)
+    }
+    if (availableLanguages.isNotEmpty()) {
+        return !availableLanguages.all(::isRussianLanguage)
+    }
+    val src = sourceLanguage?.trim().orEmpty()
+    if (src.isEmpty() || src.equals("multi", ignoreCase = true)) {
+        return false
+    }
+    return !isRussianLanguage(src)
+}
+
+internal fun detailsActions(local: Boolean, showAutoRu: Boolean): List<DetailsAction> = buildList {
+    add(DetailsAction.LIBRARY)
+    if (!local) add(DetailsAction.FOLLOW)
+    if (showAutoRu) add(DetailsAction.AUTO_RU)
+}
+
+internal fun effectiveAutoRu(bookAutoRu: Boolean, chapterLanguage: String?): Boolean =
+    bookAutoRu && !isRussianLanguage(chapterLanguage)
+
+internal fun orderChapters(entries: List<ChapterItem>, newestFirst: Boolean): List<ChapterItem> =
+    if (newestFirst) entries else entries.asReversed()
+
+internal fun chapterSortLabel(newestFirst: Boolean): String =
+    if (newestFirst) "Сначала новые" else "Сначала старые"
+
 @Composable
 private fun ChapterList(m: Manga) {
     val model = vm
     val ops = actions.current
     val ctx = LocalContext.current
+    val prefs by model.settings.collectAsStateWithLifecycle()
     val saved by remember(m.key) { model.dao.observe(m.key) }.collectAsStateWithLifecycle(null)
     val book = saved ?: LibraryItem(m)
     val chapters by remember(m.key) { model.dao.chapters(m.key) }.collectAsStateWithLifecycle(emptyList())
@@ -90,13 +147,17 @@ private fun ChapterList(m: Manga) {
     val tasks by model.tasks.collectAsStateWithLifecycle()
     val languages = remember(chapters) { chapters.map { it.chapter.language }.distinct() }
     var lang by rememberSaveable(m.key) { mutableStateOf("") }
-    val selected = lang.ifBlank { chapters.find { it.key == book.chapterKey }?.chapter?.language
-        ?: listOf("ru","en","ja","ko","zh").firstOrNull { it in languages } ?: languages.firstOrNull().orEmpty() }
-    val entries = remember(chapters,selected) { chapters.filter { it.chapter.language == selected } }
-    var newest by rememberSaveable { mutableStateOf(true) }
-    val visible = if (newest) entries else entries.asReversed()
+    val lastReadLang = remember(chapters, book.chapterKey) {
+        chapters.find { it.key == book.chapterKey }?.chapter?.language
+    }
+    val selected = resolveSelectedLanguage(lang, languages, lastReadLang)
+    val entries = remember(chapters, selected) { chapters.filter { it.chapter.language == selected } }
+    val newest = prefs.chaptersNewest
+    val visible = remember(entries, newest) { orderChapters(entries, newest) }
     val read = entries.find { it.key == book.chapterKey && !it.read }
         ?: entries.lastOrNull { !it.read } ?: entries.firstOrNull()
+    val sourceLanguage = remember(m.sourceId) { model.sourceLanguage(m.sourceId) }
+    val showAutoRu = shouldShowAutoRu(selected, languages, sourceLanguage)
     var binding by remember { mutableStateOf(false) }
     var glossaryOpen by remember { mutableStateOf(false) }
     var deleting by remember { mutableStateOf<Chapter?>(null) }
@@ -138,18 +199,37 @@ private fun ChapterList(m: Manga) {
             if (busy) LinearWavyProgressIndicator(Modifier.fillMaxWidth().padding(vertical = 6.dp))
             if (error != null) Notice(error!!, model::retryDetails)
             Spacer(Modifier.height(10.dp))
-            val flags = listOf(book.inLibrary, book.follow, book.autoRu)
-            val indices = if (local) listOf(0,2) else listOf(0,1,2)
-            Connected(indices.map { listOf(if (book.inLibrary) "В полке" else "На полку", "Следить", "Авто RU")[it] },
-                indices.indices.filter { flags[indices[it]] }.toSet(),
-                indices.map { listOf(R.drawable.ic_bookmark,R.drawable.ic_notifications,R.drawable.ic_translate)[it] }) { index ->
-                val next = when (indices[index]) {
-                    0 -> book.copy(inLibrary = !book.inLibrary)
-                    1 -> {
+            val actionButtons = detailsActions(local = local, showAutoRu = showAutoRu)
+            Connected(
+                labels = actionButtons.map { action ->
+                    when (action) {
+                        DetailsAction.LIBRARY -> if (book.inLibrary) "В полке" else "На полку"
+                        DetailsAction.FOLLOW -> "Следить"
+                        DetailsAction.AUTO_RU -> "Авто RU"
+                    }
+                },
+                selected = actionButtons.indices.filter { idx ->
+                    when (actionButtons[idx]) {
+                        DetailsAction.LIBRARY -> book.inLibrary
+                        DetailsAction.FOLLOW -> book.follow
+                        DetailsAction.AUTO_RU -> book.autoRu
+                    }
+                }.toSet(),
+                icons = actionButtons.map { action ->
+                    when (action) {
+                        DetailsAction.LIBRARY -> R.drawable.ic_bookmark
+                        DetailsAction.FOLLOW -> R.drawable.ic_notifications
+                        DetailsAction.AUTO_RU -> R.drawable.ic_translate
+                    }
+                }
+            ) { index ->
+                val next = when (actionButtons[index]) {
+                    DetailsAction.LIBRARY -> book.copy(inLibrary = !book.inLibrary)
+                    DetailsAction.FOLLOW -> {
                         if (!book.follow) requestNotificationsIfNeeded()
                         book.copy(follow = !book.follow, inLibrary = !book.follow || book.inLibrary)
                     }
-                    else -> {
+                    DetailsAction.AUTO_RU -> {
                         if (!book.autoRu) requestNotificationsIfNeeded()
                         book.copy(autoRu = !book.autoRu)
                     }
@@ -169,14 +249,18 @@ private fun ChapterList(m: Manga) {
                 }
             }
             Section("Главы · ${entries.size}") {
-                if (entries.size > 1) Link(if (newest) "Сначала новые" else "Сначала старые",R.drawable.ic_sort) { newest = !newest }
+                if (entries.size > 1) Link(chapterSortLabel(newest), R.drawable.ic_sort) {
+                    model.configure { it.copy(chaptersNewest = !it.chaptersNewest) }
+                }
             }
             if (entries.isEmpty() && !busy && error == null) Empty("У источника пока нет глав")
         }
         itemsIndexed(visible, key = { _, it -> it.key }) { i, entry ->
             val ch = entry.chapter
             val task = tasks.firstOrNull { it.key == entry.key }
-            Segment(i, entries.size, action = { ops.read(Reading(m,entry,book.autoRu)) }) {
+            val chapterIsRu = isRussianLanguage(ch.language)
+            val translateChapter = effectiveAutoRu(book.autoRu, ch.language)
+            Segment(i, entries.size, action = { ops.read(Reading(m, entry, translateChapter)) }) {
                 Column(Modifier.weight(1f)) {
                     Name(meta("Глава ${ch.number.short()}",ch.title), 2)
                     Meta(meta(elapsed(ch.publishedAt), ch.language.uppercase(), when {
@@ -190,7 +274,7 @@ private fun ChapterList(m: Manga) {
                 }
                 when {
                     task != null -> TaskControl(task)
-                    entry.downloaded && !ch.language.equals("ru", true) -> Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    entry.downloaded && !chapterIsRu -> Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Square(R.drawable.ic_translate, "Предперевести главу") {
                             requestNotificationsIfNeeded()
                             model.action {
@@ -201,18 +285,23 @@ private fun ChapterList(m: Manga) {
                         Square(R.drawable.ic_delete, "Удалить с устройства") { deleting = ch }
                     }
                     entry.downloaded -> Square(R.drawable.ic_delete, "Удалить с устройства") { deleting = ch }
-                    else -> Square(R.drawable.ic_download, if (book.autoRu && !ch.language.equals("ru", true)) "Скачать и перевести" else "Скачать") {
-                        if (book.autoRu && !ch.language.equals("ru", true)) requestNotificationsIfNeeded()
-                        model.action { model.storage.enqueue(ch, translate = book.autoRu, now = true) }
+                    else -> Square(R.drawable.ic_download, if (translateChapter) "Скачать и перевести" else "Скачать") {
+                        if (translateChapter) requestNotificationsIfNeeded()
+                        model.action { model.storage.enqueue(ch, translate = translateChapter, now = true) }
                     }
                 }
             }
         }
     }
     deleting?.let { chapter ->
+        val chapterIsRu = isRussianLanguage(chapter.language)
         AlertDialog(onDismissRequest = { deleting = null }, title = { Text("Удалить ${chapter.caption()}?") },
-            text = { Text(if (local) "Копия книги и её перевод будут удалены. Исходный файл останется на устройстве."
-                else "Удалятся скачанная глава и кэш перевода.") },
+            text = { Text(when {
+                local && chapterIsRu -> "Копия книги будет удалена. Исходный файл останется на устройстве."
+                local -> "Копия книги и её перевод будут удалены. Исходный файл останется на устройстве."
+                chapterIsRu -> "Скачанная глава будет удалена с устройства."
+                else -> "Удалятся скачанная глава и кэш перевода."
+            }) },
             confirmButton = { TextButton({
                 deleting = null
                 model.action { model.storage.delete(chapter); if (local) ops.back() }
@@ -234,12 +323,23 @@ private fun ReadButton(
     val model = vm
     val ops = actions.current
     var menu by remember { mutableStateOf(false) }
+    val local = book.manga.sourceId == "local"
+    val canTranslate = !isRussianLanguage(next.chapter.language)
+    val openNext = { ops.read(Reading(book.manga, next, effectiveAutoRu(book.autoRu, next.chapter.language))) }
+    if (local && !canTranslate) {
+        Button(onClick = openNext, modifier = Modifier.fillMaxWidth().height(52.dp)) {
+            Symbol(R.drawable.ic_play_arrow)
+            Spacer(Modifier.width(8.dp))
+            Text("Читать гл. ${next.number.short()}", maxLines = 1)
+        }
+        return
+    }
     val batch = entries.asReversed().dropWhile { it.key != next.key }.distinctBy { it.number }.take(5)
     Box {
         SplitButtonLayout(
             leadingButton = {
                 SplitButtonDefaults.LeadingButton(
-                    onClick = { ops.read(Reading(book.manga, next, book.autoRu)) },
+                    onClick = openNext,
                     modifier = Modifier.fillMaxWidth().height(52.dp)) {
                     Symbol(R.drawable.ic_play_arrow)
                     Spacer(Modifier.width(8.dp))
@@ -251,32 +351,44 @@ private fun ReadButton(
             }, modifier = Modifier.fillMaxWidth(), spacing = 2.dp)
         Box(Modifier.align(Alignment.BottomEnd)) {
             DropdownMenu(menu, { menu = false }) {
-                if (book.manga.sourceId != "local") {
+                if (!local) {
                     val count = when (batch.size) { 1 -> "1 главу"; 5 -> "5 глав"; else -> "${batch.size} главы" }
-                    DropdownMenuItem({ Text("Скачать и предперевести $count") }, {
-                        menu = false
-                        onRequestNotifications()
-                        model.action {
-                            batch.forEach { model.storage.enqueue(it.chapter, translate = true, now = true) }
-                            model.message("Предперевод ($count) поставлен в очередь")
-                        }
-                    })
+                    if (canTranslate) {
+                        DropdownMenuItem({ Text("Скачать и предперевести $count") }, {
+                            menu = false
+                            onRequestNotifications()
+                            model.action {
+                                batch.forEach {
+                                    model.storage.enqueue(
+                                        it.chapter,
+                                        translate = !isRussianLanguage(it.chapter.language),
+                                        now = true
+                                    )
+                                }
+                                model.message("Предперевод ($count) поставлен в очередь")
+                            }
+                        })
+                    }
                     DropdownMenuItem({ Text("Скачать $count CBZ") }, {
                         menu = false
                         model.action { batch.forEach { model.storage.enqueue(it.chapter) } }
                     })
-                } else DropdownMenuItem({ Text("Предперевести всю главу на RU") }, {
-                    menu = false
-                    onRequestNotifications()
-                    model.action {
-                        model.storage.enqueue(next.chapter, translate = true, now = true)
-                        model.message("Предперевод главы поставлен в очередь")
-                    }
-                })
-                DropdownMenuItem({ Text("Читать в оригинале") }, {
-                    menu = false
-                    ops.read(Reading(book.manga, next, false))
-                })
+                } else if (canTranslate) {
+                    DropdownMenuItem({ Text("Предперевести всю главу на RU") }, {
+                        menu = false
+                        onRequestNotifications()
+                        model.action {
+                            model.storage.enqueue(next.chapter, translate = true, now = true)
+                            model.message("Предперевод главы поставлен в очередь")
+                        }
+                    })
+                }
+                if (canTranslate) {
+                    DropdownMenuItem({ Text("Читать в оригинале") }, {
+                        menu = false
+                        ops.read(Reading(book.manga, next, false))
+                    })
+                }
             }
         }
     }

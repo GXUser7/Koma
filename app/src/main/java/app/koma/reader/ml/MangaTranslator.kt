@@ -42,10 +42,21 @@ import kotlin.math.abs
 /** One page in a Burst-OCR + warm-LLM translation batch. */
 data class BurstPage(val index: Int, val file: File)
 
+/** Live stage telemetry emitted from background chapter LLM/ML Kit translation. */
+data class WorkerTranslationUpdate(
+    val pageIndex: Int,
+    val phase: EnginePhase,
+    val modelName: String,
+    val backendLabel: String,
+    val bubbleDone: Int = 0,
+    val bubbleTotal: Int = 0,
+    val tokens: Int = 0
+)
+
 /**
  * Pure thermal- and priority-aware GPU pacing plan for native llama.cpp GPU inference (Vulkan / OpenCL).
  * - [tokenDelayMs]: per-token sleep inside native decode loop (0 ms = full speed).
- * - [interBubblePauseMs]: breather between consecutive PLaMo-3 bubbles on the same page.
+ * - [interBubblePauseMs]: breather between consecutive per-bubble GPU decodes (PLaMo-3 / TranslateGemma4 Sub) on the same page.
  * - [interPageCooldownMs]: breather after finishing a foreground lookahead prefetch page.
  */
 internal data class GpuPacingPlan(
@@ -88,6 +99,147 @@ internal fun computeGpuPacing(
             thermalStatus == PowerManager.THERMAL_STATUS_MODERATE -> GpuPacingPlan(5, 100L, 0L)
             else -> GpuPacingPlan(10, 250L, 0L)
         }
+    }
+}
+
+internal fun isPerBubbleModelFamily(family: ModelFamily): Boolean =
+    family == ModelFamily.PLAMO3 || family == ModelFamily.GEMMA4_SUB
+
+internal fun isPerBubbleProfile(profile: String): Boolean {
+    val spec = modelSpecOrNull(profile) ?: return false
+    return isPerBubbleModelFamily(spec.family)
+}
+
+internal fun formatTranslatorLabel(profile: String): String {
+    val resolved = normalizeProfile(profile)
+    if (resolved == "fast") return "ML Kit"
+    val full = manifest[resolved]?.spec?.name ?: return resolved
+    return full.substringBefore(" ·").substringBefore(" (").trim().ifBlank { full }
+}
+
+/** True iff [bubbles] contains at least one bubble with translatable letters (not blank/punctuation/digits only). */
+internal fun hasTranslatableBubbles(bubbles: List<SpeechBubble>): Boolean =
+    bubbles.any { isTranslatableBubbleText(it.original) }
+
+/** Preserve non-translatable bubbles (`...`, `?!`, `1868`, etc.) verbatim without invoking any LLM or ML Kit. */
+internal fun passThroughNonTranslatable(bubbles: List<SpeechBubble>): List<SpeechBubble> =
+    bubbles.map { it.copy(ru = it.original.trim()) }
+
+/**
+ * Pure lazy-load gate: returns true ONLY when a translation request genuinely requires loading/invoking
+ * an LLM (or ML Kit), i.e. translation is enabled, language is foreign (non-RU), page is not yet cached
+ * for the target profile, and OCR found >= 1 translatable bubble.
+ */
+internal fun shouldInvokeTranslator(
+    language: String,
+    profile: String,
+    cached: TranslatedPage?,
+    bubbles: List<SpeechBubble>,
+    enabled: Boolean = true
+): Boolean {
+    if (!enabled) return false
+    val lang = language.lowercase().substringBefore('-')
+    if (lang == "ru") return false
+    val resolved = normalizeProfile(profile)
+    if (cached != null && cached.language == lang && cached.profile == resolved) return false
+    return hasTranslatableBubbles(bubbles)
+}
+
+/**
+ * Pure RAM coexistence policy deciding whether a resident warm LLM can safely stay loaded
+ * while transient OCR runs (ONNX ComicDetector/Manga-OCR ~250-350 MB peak, or ML Kit ~100-150 MB).
+ * Large 4-5+ GB models (e.g. TranslateGemma4 Sub E4B, Hy-MT3 7B) never coexist on <= 8 GB phones
+ * (< 9.5 GB totalMem) and require >= 2000 MB free headroom on 12-16 GB phones.
+ */
+internal fun canCoexistOcrAndLlm(
+    totalMemBytes: Long,
+    availMemBytes: Long,
+    lowMemory: Boolean,
+    warmModelEstRamGb: Double = 0.0
+): Boolean {
+    if (lowMemory || totalMemBytes <= 0L || availMemBytes <= 0L) return false
+    if (warmModelEstRamGb >= 4.0) {
+        if (totalMemBytes < 9_500_000_000L) return false
+        return availMemBytes >= 2_000L * 1024L * 1024L
+    }
+    val minAvailMb = if (totalMemBytes >= 7_000_000_000L) 1200L else 1400L
+    return availMemBytes >= minAvailMb * 1024L * 1024L
+}
+
+/**
+ * Pure, testable coordinator governing lazy Reader LLM unload policy:
+ * - `onReaderOpened()` NEVER cancels a pending unload from a previous closed/inactive session
+ *   (so closing a foreign chapter and immediately opening a RU or cached chapter still frees RAM).
+ * - `onReaderClosed()` and `onReaderTranslationInactive()` (switching to RU / toggling translation OFF)
+ *   reclaim warm LLM RAM IMMEDIATELY (`0 ms`) whenever no background worker is active.
+ * - While Reader is actively translating a foreign chapter, keeps the warm LLM for [idleUnloadMs]
+ *   between pages; real translation work bumps generation via [beginActiveTranslation] so a
+ *   racing unload from a quick OFF->ON toggle can never clobber a freshly needed engine.
+ */
+internal class ReaderUnloadCoordinator(
+    private val idleUnloadMs: Long = 90_000L,
+    private val readerClosedUnloadMs: Long = 0L
+) {
+    private val lock = Any()
+    private var readerOpen = false
+    private var readerTranslationActive = false
+    private var generation = 0L
+
+    val isReaderOpen: Boolean
+        get() = synchronized(lock) { readerOpen }
+
+    val isReaderTranslationActive: Boolean
+        get() = synchronized(lock) { readerTranslationActive }
+
+    val currentGeneration: Long
+        get() = synchronized(lock) { generation }
+
+    /** Mark Reader open WITHOUT cancelling any pending unload (RU/cached Reader must not pin stale LLM). */
+    fun onReaderOpened() {
+        synchronized(lock) {
+            readerOpen = true
+        }
+    }
+
+    /** Mark Reader translation enabled for a foreign chapter (does NOT load LLM or cancel stale unload until work starts). */
+    fun onReaderTranslationActive() {
+        synchronized(lock) {
+            readerTranslationActive = true
+        }
+    }
+
+    /** Bump generation right when real translation work starts so any prior scheduled unload becomes stale. */
+    fun beginActiveTranslation(): Long = synchronized(lock) {
+        ++generation
+    }
+
+    /** Reader closed: returns unload delay (0 ms immediate) if no worker is active, or null if worker owns lifecycle. */
+    fun onReaderClosed(hasActiveWorker: Boolean): Long? = synchronized(lock) {
+        readerOpen = false
+        readerTranslationActive = false
+        if (hasActiveWorker) null else readerClosedUnloadMs
+    }
+
+    /** Translation turned OFF or switched to RU inside Reader: unload immediately (0 ms) if no worker is active. */
+    fun onReaderTranslationInactive(hasActiveWorker: Boolean): Long? = synchronized(lock) {
+        readerTranslationActive = false
+        if (hasActiveWorker) null else readerClosedUnloadMs
+    }
+
+    /** Delay to schedule after a Reader page or background worker finishes while app is in foreground. */
+    fun postWorkUnloadDelayMs(hasActiveWorker: Boolean): Long? = synchronized(lock) {
+        if (hasActiveWorker) return null
+        if (readerOpen && readerTranslationActive) idleUnloadMs else readerClosedUnloadMs
+    }
+
+    /** Advance generation and capture token for a newly scheduled unload job. */
+    fun nextUnloadToken(): Long = synchronized(lock) {
+        ++generation
+    }
+
+    /** Verify inside exclusive lock that this unload token was not superseded by fresh translation work. */
+    fun isTokenCurrent(token: Long): Boolean = synchronized(lock) {
+        generation == token
     }
 }
 
@@ -519,12 +671,14 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
     private val lifecycleScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val idleLock = Any()
     private var idleJob: Job? = null
-    private var idleGeneration: Long = 0L
+    private val readerUnload = ReaderUnloadCoordinator(
+        idleUnloadMs = IDLE_UNLOAD_MS,
+        readerClosedUnloadMs = READER_CLOSED_UNLOAD_MS
+    )
 
     @Volatile private var warmEngine: LlmEngine? = null
     @Volatile private var warmProfile: String? = null
     @Volatile private var readerEngineActive = false
-    @Volatile private var readerOpen = false
     @Volatile private var powerMode: PowerMode = PowerMode.FOREGROUND
     @Volatile private var inFlightPageIndex: Int = -1
     @Volatile private var inFlightStatus: TranslationStatus? = null
@@ -550,6 +704,7 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
     }
 
     init {
+        Onnx.thermalStatusProvider = { currentThermalStatus() }
         if (lifecycleGuard.isAppInBackground) {
             powerMode = PowerMode.BACKGROUND_ECO
             Onnx.backgroundEco = true
@@ -652,29 +807,34 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
         }
     }
 
-    /** True when the warm LLM and transient ONNX OCR (~250–350 MB peak, pure CPU EP freed on close) can safely coexist in RAM. */
+    /** True when the warm LLM and transient OCR (~250–350 MB peak, pure CPU EP freed on close) can safely coexist in RAM. */
     fun canCoexistOcrAndLlm(): Boolean {
         val am = app.getSystemService(ActivityManager::class.java) ?: return false
         val info = ActivityManager.MemoryInfo()
         am.getMemoryInfo(info)
-        if (info.lowMemory) return false
-        val totalGb = info.totalMem / (1024L * 1024L * 1024L)
-        val minAvailMb = if (totalGb >= 8L) 1200L else 1400L
-        return info.availMem >= minAvailMb * 1024L * 1024L
+        val warmEstRamGb = warmProfile?.let { manifest[it]?.spec?.estRamGb } ?: 0.0
+        return canCoexistOcrAndLlm(
+            totalMemBytes = info.totalMem,
+            availMemBytes = info.availMem,
+            lowMemory = info.lowMemory,
+            warmModelEstRamGb = warmEstRamGb
+        )
     }
 
     fun hasWarmEngine(): Boolean = warmEngine?.isLoaded == true
 
     /**
-     * True iff [language] is non-Russian and the required ONNX OCR models are already installed on disk
-     * (`detector`, plus `mangaocr` for Japanese) — never triggers any network download.
+     * True iff [language] is non-Russian and its required OCR models are ready without network download:
+     * - JA requires local ONNX `detector` + `mangaocr`
+     * - EN/KO/ZH run directly through Google ML Kit (no 95 MB ONNX detector needed).
      */
     fun canAutoOcr(language: String): Boolean {
         val lang = language.lowercase().substringBefore('-')
         if (lang == "ru") return false
         if (lang !in listOf("en", "ko", "zh", "ja")) return false
-        if (!models.isInstalled("detector")) return false
-        if (lang == "ja" && !models.isInstalled("mangaocr")) return false
+        if (lang == "ja") {
+            return models.isInstalled("detector") && models.isInstalled("mangaocr")
+        }
         return true
     }
 
@@ -691,7 +851,7 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
 
     private fun cancelIdleUnload() {
         synchronized(idleLock) {
-            idleGeneration++
+            readerUnload.beginActiveTranslation()
             idleJob?.cancel()
             idleJob = null
         }
@@ -702,6 +862,24 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
         withContext(NonCancellable + Dispatchers.IO) {
             Stages.exclusive {
                 if (lifecycleGuard.shouldUnloadNow()) {
+                    unloadWarmLocked()
+                }
+            }
+        }
+    }
+
+    private suspend fun unloadWarmSynchronouslyIfIdle() {
+        val token = synchronized(idleLock) {
+            idleJob?.cancel()
+            idleJob = null
+            readerUnload.nextUnloadToken()
+        }
+        withContext(NonCancellable + Dispatchers.IO) {
+            Stages.exclusive {
+                val stillCurrent = synchronized(idleLock) { readerUnload.isTokenCurrent(token) }
+                if (stillCurrent && !lifecycleGuard.hasActiveWorker && !readerEngineActive &&
+                    !(readerUnload.isReaderOpen && readerUnload.isReaderTranslationActive)
+                ) {
                     unloadWarmLocked()
                 }
             }
@@ -867,22 +1045,35 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
         }
     }
 
-    /** Called when Reader enters composition so idle timer uses full foreground timeout. */
+    /** Called when Reader enters composition (never loads an LLM and never cancels a pending unload). */
     fun onReaderOpened() {
-        readerOpen = true
-        cancelIdleUnload()
+        readerUnload.onReaderOpened()
     }
 
-    /** Called when Reader closes: never kills an active background chapter worker. */
-    fun onReaderClosed() {
-        readerOpen = false
+    /** Called when Reader actively requests translation for a foreign chapter (does NOT load LLM eagerly). */
+    fun onReaderTranslationActive() {
+        readerUnload.onReaderTranslationActive()
+    }
+
+    /** Called when Reader switches to Russian or disables translation: free warm LLM immediately if no worker is active. */
+    fun onReaderTranslationInactive() {
         cancelReaderActive()
-        if (!lifecycleGuard.hasActiveWorker) {
-            if (lifecycleGuard.isAppInBackground) {
-                lifecycleGuard.onAppBackground(urgent = false)
-            } else {
-                scheduleIdleUnload(READER_CLOSED_UNLOAD_MS)
-            }
+        val delayMs = readerUnload.onReaderTranslationInactive(lifecycleGuard.hasActiveWorker) ?: return
+        if (lifecycleGuard.isAppInBackground) {
+            lifecycleGuard.onAppBackground(urgent = false)
+        } else {
+            scheduleIdleUnload(delayMs)
+        }
+    }
+
+    /** Called when Reader closes: frees warm LLM immediately when no background worker is active. */
+    fun onReaderClosed() {
+        cancelReaderActive()
+        val delayMs = readerUnload.onReaderClosed(lifecycleGuard.hasActiveWorker) ?: return
+        if (lifecycleGuard.isAppInBackground) {
+            lifecycleGuard.onAppBackground(urgent = false)
+        } else {
+            scheduleIdleUnload(delayMs)
         }
     }
 
@@ -899,7 +1090,12 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
         if (shouldUnload) {
             unloadWarmSynchronouslyIfDue()
         } else if (warmEngine != null && !lifecycleGuard.hasActiveWorker) {
-            scheduleIdleUnload(if (readerOpen) IDLE_UNLOAD_MS else READER_CLOSED_UNLOAD_MS)
+            val delayMs = readerUnload.postWorkUnloadDelayMs(hasActiveWorker = false)
+            if (delayMs == 0L) {
+                unloadWarmSynchronouslyIfIdle()
+            } else if (delayMs != null) {
+                scheduleIdleUnload(delayMs)
+            }
         }
     }
 
@@ -920,7 +1116,12 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
             if (shouldUnload) {
                 unloadWarmSynchronouslyIfDue()
             } else if (warmEngine != null && !lifecycleGuard.hasActiveWorker) {
-                scheduleIdleUnload(if (readerOpen) IDLE_UNLOAD_MS else READER_CLOSED_UNLOAD_MS)
+                val delayMs = readerUnload.postWorkUnloadDelayMs(hasActiveWorker = false)
+                if (delayMs == 0L) {
+                    unloadWarmSynchronouslyIfIdle()
+                } else if (delayMs != null) {
+                    scheduleIdleUnload(delayMs)
+                }
             }
         }
     }
@@ -930,17 +1131,24 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
         lifecycleGuard.onMemoryPressure(urgentAbortWorker = false, unloadIfIdle = true)
     }
 
-    /** Unload warm LLM after an idle delay (e.g. 90s idle in Reader or 15s after leaving Reader). */
+    /** Unload warm LLM immediately if idle (generation-safe: never races with fresh translation start). */
+    fun unloadIfIdle() {
+        scheduleIdleUnload(0L)
+    }
+
+    /** Unload warm LLM after an idle delay (90s idle in active foreign Reader, or 0ms immediate when closed/inactive). */
     fun scheduleIdleUnload(delayMs: Long = IDLE_UNLOAD_MS) {
         if (lifecycleGuard.hasActiveWorker) return
-        val targetDelay = if (!readerOpen && delayMs > READER_CLOSED_UNLOAD_MS) READER_CLOSED_UNLOAD_MS else delayMs
+        val postDelay = readerUnload.postWorkUnloadDelayMs(hasActiveWorker = false) ?: return
+        val targetDelay = if (delayMs <= 0L) 0L else minOf(delayMs, postDelay)
+        if (targetDelay == 0L && warmEngine == null) return
         synchronized(idleLock) {
             idleJob?.cancel()
-            val gen = ++idleGeneration
+            val token = readerUnload.nextUnloadToken()
             idleJob = lifecycleScope.launch {
-                delay(targetDelay)
+                if (targetDelay > 0L) delay(targetDelay)
                 Stages.exclusive {
-                    val stillCurrent = synchronized(idleLock) { idleGeneration == gen }
+                    val stillCurrent = synchronized(idleLock) { readerUnload.isTokenCurrent(token) }
                     if (stillCurrent && !lifecycleGuard.hasActiveWorker && !readerEngineActive) {
                         unloadWarmLocked()
                     }
@@ -1014,7 +1222,8 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
     private suspend fun ensureWarmEngine(
         profile: String,
         pageIndex: Int,
-        autoDownload: Boolean
+        autoDownload: Boolean,
+        onWorkerLoad: ((modelName: String, backendLabel: String) -> Unit)? = null
     ): Pair<LlmEngine, AiModelSpec> {
         val bundle = manifest.getValue(profile)
         val directory = models.requireFiles(profile, autoDownload = autoDownload)
@@ -1027,14 +1236,18 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
             return existing to bundle.spec
         }
         Log.i(TAG, "[TRANSLATOR_LOAD] profile=$profile prev=$warmProfile path=$path")
-        val loadListener: EngineProgressListener? = if (pageIndex >= 0) {
+        val loadListener: EngineProgressListener? = if (pageIndex >= 0 || onWorkerLoad != null) {
             { phase, _ ->
                 if (phase == EnginePhase.LOADING_MODEL) {
-                    _status.value = TranslationStatus.LoadingModel(
-                        modelName = bundle.spec.name,
-                        backendLabel = shortBackend(null, bundle.spec),
-                        pageIndex = pageIndex
-                    )
+                    val backendStr = shortBackend(null, bundle.spec)
+                    if (pageIndex >= 0) {
+                        _status.value = TranslationStatus.LoadingModel(
+                            modelName = bundle.spec.name,
+                            backendLabel = backendStr,
+                            pageIndex = pageIndex
+                        )
+                    }
+                    onWorkerLoad?.invoke(bundle.spec.name, backendStr)
                 }
             }
         } else null
@@ -1080,6 +1293,10 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
             require(options.outWidth > 0 && options.outHeight > 0) { "Не удалось открыть страницу" }
             return@withContext TranslatedPage(options.outWidth, options.outHeight, lang, emptyList(), resolvedProfile)
         }
+        val preCached = (loadCached?.invoke() ?: cached)?.takeIf { it.language == lang && it.profile == resolvedProfile }
+        if (preCached != null) {
+            return@withContext preCached
+        }
         if (!autoDownload && resolvedProfile != "fast" && !models.isInstalled(resolvedProfile)) {
             val spec = manifest.getValue(resolvedProfile).spec
             emitMissingOrPartialModelStatus(resolvedProfile, pageIndex)
@@ -1101,7 +1318,7 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
                 },
                 open = {
                     _status.value = TranslationStatus.DetectingText(pageIndex)
-                    val detector = models.requireFiles("detector", autoDownload = true)
+                    val detector = if (lang == "ja") models.requireFiles("detector", autoDownload = true) else null
                     val japanese = if (lang == "ja") models.requireFiles("mangaocr", autoDownload = true) else null
                     OcrPage(app, detector, japanese, lang)
                 },
@@ -1166,6 +1383,12 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
         require(lang in listOf("en", "ko", "zh", "ja", "ru")) { "Выбери язык главы в читалке" }
         if (lang == "ru") return@withContext
 
+        val anyUncached = pages.any { item ->
+            val existing = loadCached(item.index)
+            existing == null || existing.language != lang || existing.profile != resolvedProfile
+        }
+        if (!anyUncached) return@withContext
+
         val focusPage = pages.first().index
         if (!autoDownload && resolvedProfile != "fast" && !models.isInstalled(resolvedProfile)) {
             val spec = manifest.getValue(resolvedProfile).spec
@@ -1198,7 +1421,7 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
                 },
                 open = {
                     _status.value = TranslationStatus.DetectingText(focusPage)
-                    val detector = models.requireFiles("detector", autoDownload = true)
+                    val detector = if (lang == "ja") models.requireFiles("detector", autoDownload = true) else null
                     val japanese = if (lang == "ja") models.requireFiles("mangaocr", autoDownload = true) else null
                     OcrPage(app, detector, japanese, lang)
                 },
@@ -1223,7 +1446,6 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
 
             // Pass 2: Translate each page in order (focus page FIRST, then lookahead N+1, N+2).
             if (resolvedProfile == "fast") {
-                if (warmEngine != null) Stages.exclusive { unloadWarmLocked() }
                 translateBurstFast(pages, lang, resolvedProfile, focusPage, loadCached, save, onPageDone)
             } else {
                 for (item in pages) {
@@ -1241,9 +1463,13 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
                         profile = resolvedProfile,
                         loadCached = { loadCached(item.index) },
                         translate = { page ->
-                            ranLlm = true
-                            val ctx = contextForPage(item.index)
-                            translateWithLlmLocked(page, resolvedProfile, ctx, item.index, isPrefetch, autoDownload)
+                            if (!hasTranslatableBubbles(page.bubbles)) {
+                                passThroughNonTranslatable(page.bubbles)
+                            } else {
+                                ranLlm = true
+                                val ctx = contextForPage(item.index)
+                                translateWithLlmLocked(page, resolvedProfile, ctx, item.index, isPrefetch, autoDownload)
+                            }
                         },
                         save = { save(item.index, it) }
                     )
@@ -1305,6 +1531,10 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
             require(options.outWidth > 0 && options.outHeight > 0) { "Не удалось открыть страницу" }
             return@withContext TranslatedPage(options.outWidth, options.outHeight, lang, emptyList(), resolvedProfile)
         }
+        val preCached = loadCached()?.takeIf { it.language == lang && it.profile == resolvedProfile }
+        if (preCached != null) {
+            return@withContext preCached
+        }
         if (resolvedProfile != "fast" && !models.isInstalled(resolvedProfile)) {
             val spec = manifest.getValue(resolvedProfile).spec
             if (!isPrefetchNow()) emitMissingOrPartialModelStatus(resolvedProfile, pageIndex)
@@ -1333,7 +1563,7 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
                         TranslationStatus.DetectingText(pageIndex, startedAtMs = pageStartedAtMs),
                         "OCR"
                     )
-                    val detector = models.requireFiles("detector", autoDownload = true)
+                    val detector = if (lang == "ja") models.requireFiles("detector", autoDownload = true) else null
                     val japanese = if (lang == "ja") models.requireFiles("mangaocr", autoDownload = true) else null
                     OcrPage(app, detector, japanese, lang)
                 },
@@ -1349,21 +1579,25 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
                     }
                 },
                 translate = { page ->
-                    if (pageStartedAtMs == 0L) pageStartedAtMs = System.currentTimeMillis()
-                    ranLlm = (resolvedProfile != "fast")
-                    readerEngineActive = true
-                    try {
-                        translateBubblesLocked(
-                            page = page,
-                            profile = resolvedProfile,
-                            context = context,
-                            pageIndex = pageIndex,
-                            isPrefetchNow = isPrefetchNow,
-                            autoDownload = false,
-                            startedAtMs = pageStartedAtMs
-                        )
-                    } finally {
-                        readerEngineActive = false
+                    if (!hasTranslatableBubbles(page.bubbles)) {
+                        passThroughNonTranslatable(page.bubbles)
+                    } else {
+                        if (pageStartedAtMs == 0L) pageStartedAtMs = System.currentTimeMillis()
+                        ranLlm = (resolvedProfile != "fast")
+                        readerEngineActive = true
+                        try {
+                            translateBubblesLocked(
+                                page = page,
+                                profile = resolvedProfile,
+                                context = context,
+                                pageIndex = pageIndex,
+                                isPrefetchNow = isPrefetchNow,
+                                autoDownload = false,
+                                startedAtMs = pageStartedAtMs
+                            )
+                        } finally {
+                            readerEngineActive = false
+                        }
                     }
                 },
                 save = save
@@ -1419,14 +1653,17 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
                 if (lifecycleGuard.isAppInBackground) {
                     lifecycleGuard.onAppBackground(urgent = false)
                 } else {
-                    scheduleIdleUnload(if (readerOpen) IDLE_UNLOAD_MS else READER_CLOSED_UNLOAD_MS)
+                    val delayMs = readerUnload.postWorkUnloadDelayMs(hasActiveWorker = false)
+                    if (delayMs != null) scheduleIdleUnload(delayMs)
                 }
             }
         }
     }
 
     /**
-     * Pass 1 of 2-pass chapter worker / Reader pre-OCR batch: OCR pages using ONE Detector + ONE OCR session.
+     * Pass 1 of 2-pass chapter worker / Reader pre-OCR batch:
+     * - JA: runs ONE ComicDetector -> close -> ONE Manga-OCR session across the chunk.
+     * - EN/KO/ZH: runs direct ML Kit directly without loading the 95 MB CPU ComicDetector.
      * Preserves any warm LLM when [canCoexistOcrAndLlm] allows (trimming transient KV caches only);
      * unloads warm LLM only on tight-RAM devices.
      */
@@ -1434,7 +1671,8 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
         pages: List<BurstPage>,
         language: String,
         loadCached: suspend (Int) -> TranslatedPage?,
-        save: suspend (Int, TranslatedPage) -> Unit
+        save: suspend (Int, TranslatedPage) -> Unit,
+        onProgress: ((stage: String, done: Int, total: Int) -> Unit)? = null
     ) = withContext(Dispatchers.IO) {
         if (pages.isEmpty()) return@withContext
         val lang = language.lowercase().substringBefore('-')
@@ -1452,19 +1690,23 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
                 }
             },
             open = {
-                val detector = models.requireFiles("detector", autoDownload = true)
+                val detector = if (lang == "ja") models.requireFiles("detector", autoDownload = true) else null
                 val japanese = if (lang == "ja") models.requireFiles("mangaocr", autoDownload = true) else null
                 OcrPage(app, detector, japanese, lang)
             },
             recognizeAll = { ocr, missing, onReady ->
                 ocr.scanBurst(
                     files = missing.map { it.file },
-                    onPageReady = { pos, page -> onReady(missing[pos], page) }
+                    onPageReady = { pos, page -> onReady(missing[pos], page) },
+                    onProgress = onProgress
                 )
             },
             save = { item, page -> save(item.index, page) }
         )
     }
+
+    /** Short human-readable label for notifications (e.g. "TranslateGemma4 Sub", "PLaMo-3", "Hy-MT3", "ML Kit"). */
+    fun translatorLabel(profile: String): String = formatTranslatorLabel(profile)
 
     /**
      * Pass 2 of 2-pass chapter worker: translate already-OCR'd page indices in ONE warm LLM session.
@@ -1478,7 +1720,8 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
         contextForPage: suspend (Int) -> TranslationContext,
         loadCached: suspend (Int) -> TranslatedPage?,
         save: suspend (Int, TranslatedPage) -> Unit,
-        onPageDone: suspend (Int, TranslatedPage) -> Unit
+        onPageDone: suspend (Int, TranslatedPage) -> Unit,
+        onProgress: ((WorkerTranslationUpdate) -> Unit)? = null
     ) = withContext(Dispatchers.IO) {
         if (pageIndices.isEmpty()) return@withContext
         val lang = language.lowercase().substringBefore('-')
@@ -1487,28 +1730,72 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
         ensureTranslatorReadyForWorker(resolvedProfile)
         cancelIdleUnload()
         if (resolvedProfile == "fast") {
-            if (warmEngine != null) Stages.exclusive { unloadWarmLocked() }
-            val options = TranslatorOptions.Builder()
-                .setSourceLanguage(requireNotNull(TranslateLanguage.fromLanguageTag(lang)))
-                .setTargetLanguage(TranslateLanguage.RUSSIAN)
-                .build()
-            Translation.getClient(options).use { client ->
-                client.downloadModelIfNeeded(DownloadConditions.Builder().build()).await()
+            var client: Translator? = null
+            try {
                 for ((pos, idx) in pageIndices.withIndex()) {
                     if (memoryPressureAborted.compareAndSet(true, false)) throw MemoryPressureException()
                     Stages.yieldToForegroundIfWaiting()
+                    val peek = loadCached(idx)?.takeIf { it.language == lang }
+                    if (peek != null && peek.profile != resolvedProfile && hasTranslatableBubbles(peek.bubbles) && client == null) {
+                        if (warmEngine != null) Stages.exclusive { unloadWarmLocked() }
+                        onProgress?.invoke(
+                            WorkerTranslationUpdate(
+                                pageIndex = idx,
+                                phase = EnginePhase.LOADING_MODEL,
+                                modelName = "ML Kit",
+                                backendLabel = "ML Kit"
+                            )
+                        )
+                        val options = TranslatorOptions.Builder()
+                            .setSourceLanguage(requireNotNull(TranslateLanguage.fromLanguageTag(lang)))
+                            .setTargetLanguage(TranslateLanguage.RUSSIAN)
+                            .build()
+                        client = Translation.getClient(options).also { created ->
+                            try {
+                                created.downloadModelIfNeeded(DownloadConditions.Builder().build()).await()
+                            } catch (t: Throwable) {
+                                runCatching { created.close() }
+                                throw t
+                            }
+                        }
+                    }
+                    var ranMlKit = false
                     val result = Stages.translateCached(
                         language = lang,
                         profile = resolvedProfile,
                         loadCached = { loadCached(idx) },
-                        translate = { page -> translatePageWithMlKit(client, page) },
+                        translate = { page ->
+                            if (!hasTranslatableBubbles(page.bubbles)) {
+                                passThroughNonTranslatable(page.bubbles)
+                            } else {
+                                ranMlKit = true
+                                onProgress?.invoke(
+                                    WorkerTranslationUpdate(
+                                        pageIndex = idx,
+                                        phase = EnginePhase.GENERATING,
+                                        modelName = "ML Kit",
+                                        backendLabel = "ML Kit",
+                                        bubbleDone = 0,
+                                        bubbleTotal = page.bubbles.size
+                                    )
+                                )
+                                val activeClient = client
+                                if (activeClient != null) {
+                                    translatePageWithMlKit(activeClient, page)
+                                } else {
+                                    translateFast(page)
+                                }
+                            }
+                        },
                         save = { save(idx, it) }
                     )
                     if (result != null) {
                         onPageDone(idx, result)
-                        if (pos < pageIndices.lastIndex) paceForBackgroundEco()
+                        if (ranMlKit && pos < pageIndices.lastIndex) paceForBackgroundEco()
                     }
                 }
+            } finally {
+                runCatching { client?.close() }
             }
         } else {
             for ((pos, idx) in pageIndices.withIndex()) {
@@ -1520,24 +1807,30 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
                     profile = resolvedProfile,
                     loadCached = { loadCached(idx) },
                     translate = { page ->
-                        ranLlm = true
-                        val ctx = contextForPage(idx)
-                        translateWithLlmLocked(
-                            page = page,
-                            profile = resolvedProfile,
-                            context = ctx,
-                            pageIndex = -1,
-                            isPrefetchNow = { true },
-                            autoDownload = false
-                        )
+                        if (!hasTranslatableBubbles(page.bubbles)) {
+                            passThroughNonTranslatable(page.bubbles)
+                        } else {
+                            ranLlm = true
+                            val ctx = contextForPage(idx)
+                            translateWithLlmLocked(
+                                page = page,
+                                profile = resolvedProfile,
+                                context = ctx,
+                                pageIndex = -1,
+                                isPrefetchNow = { true },
+                                autoDownload = false,
+                                workerPageIndex = idx,
+                                onWorkerProgress = onProgress
+                            )
+                        }
                     },
                     save = { save(idx, it) }
                 )
                 if (result != null) {
                     onPageDone(idx, result)
-                    if (pos < pageIndices.lastIndex) {
+                    if (ranLlm && pos < pageIndices.lastIndex) {
                         paceForBackgroundEco()
-                        if (ranLlm) paceForPrefetchIfNeeded { true }
+                        paceForPrefetchIfNeeded { true }
                     }
                 }
             }
@@ -1566,26 +1859,31 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
         isPrefetchNow: () -> Boolean = { isPrefetch },
         autoDownload: Boolean,
         startedAtMs: Long = System.currentTimeMillis()
-    ): List<SpeechBubble> = when (profile) {
-        "fast" -> {
-            if (warmEngine != null) unloadWarmLocked()
-            if (pageIndex >= 0) {
-                reportReaderStage(
-                    pageIndex, isPrefetchNow,
-                    TranslationStatus.Translating(
-                        modelName = "ML Kit",
-                        backendLabel = "ML Kit",
-                        bubbleCount = page.bubbles.size,
-                        pageIndex = pageIndex,
-                        startedAtMs = startedAtMs,
-                        isPrefetch = false
-                    ),
-                    "перевод…"
-                )
-            }
-            translateFast(page)
+    ): List<SpeechBubble> {
+        if (page.language.equals("ru", ignoreCase = true) || !hasTranslatableBubbles(page.bubbles)) {
+            return passThroughNonTranslatable(page.bubbles)
         }
-        else -> translateWithLlmLocked(page, profile, context, pageIndex, isPrefetchNow, autoDownload, startedAtMs)
+        return when (profile) {
+            "fast" -> {
+                if (warmEngine != null) unloadWarmLocked()
+                if (pageIndex >= 0) {
+                    reportReaderStage(
+                        pageIndex, isPrefetchNow,
+                        TranslationStatus.Translating(
+                            modelName = "ML Kit",
+                            backendLabel = "ML Kit",
+                            bubbleCount = page.bubbles.size,
+                            pageIndex = pageIndex,
+                            startedAtMs = startedAtMs,
+                            isPrefetch = false
+                        ),
+                        "перевод…"
+                    )
+                }
+                translateFast(page)
+            }
+            else -> translateWithLlmLocked(page, profile, context, pageIndex, isPrefetchNow, autoDownload, startedAtMs)
+        }
     }
 
     private suspend fun translateWithLlmLocked(
@@ -1611,10 +1909,34 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
         pageIndex: Int,
         isPrefetchNow: () -> Boolean,
         autoDownload: Boolean,
-        startedAtMs: Long = System.currentTimeMillis()
+        startedAtMs: Long = System.currentTimeMillis(),
+        workerPageIndex: Int = -1,
+        onWorkerProgress: ((WorkerTranslationUpdate) -> Unit)? = null
     ): List<SpeechBubble> {
+        if (page.language.equals("ru", ignoreCase = true) || !hasTranslatableBubbles(page.bubbles)) {
+            return passThroughNonTranslatable(page.bubbles)
+        }
         if (memoryPressureAborted.compareAndSet(true, false)) throw MemoryPressureException()
-        val (engine, spec) = ensureWarmEngine(profile, if (isPrefetchNow()) -1 else pageIndex, autoDownload)
+        val (engine, spec) = ensureWarmEngine(
+            profile = profile,
+            pageIndex = if (isPrefetchNow()) -1 else pageIndex,
+            autoDownload = autoDownload,
+            onWorkerLoad = onWorkerProgress?.let { cb ->
+                { modelName, backendLabel ->
+                    cb(
+                        WorkerTranslationUpdate(
+                            pageIndex = workerPageIndex,
+                            phase = EnginePhase.LOADING_MODEL,
+                            modelName = modelName,
+                            backendLabel = backendLabel,
+                            bubbleDone = 0,
+                            bubbleTotal = page.bubbles.size,
+                            tokens = 0
+                        )
+                    )
+                }
+            }
+        )
         val backendStr = shortBackend(engine.activeBackend, spec)
         if (pageIndex >= 0) {
             reportReaderStage(
@@ -1631,33 +1953,46 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
                 "перевод…"
             )
         }
-        val progressListener: EngineProgressListener? = if (pageIndex >= 0) {
+        val progressListener: EngineProgressListener? = if (pageIndex >= 0 || onWorkerProgress != null) {
             { phase, tokens ->
-                val phaseText = when (phase) {
-                    EnginePhase.LOADING_MODEL -> "Загружаю"
-                    EnginePhase.PREPARING_PREFIX -> "Готовлю контекст"
-                    EnginePhase.PREFILLING -> "Анализирую реплики"
-                    EnginePhase.GENERATING -> "Перевожу"
+                if (pageIndex >= 0) {
+                    val phaseText = when (phase) {
+                        EnginePhase.LOADING_MODEL -> "Загружаю"
+                        EnginePhase.PREPARING_PREFIX -> "Готовлю контекст"
+                        EnginePhase.PREFILLING -> "Анализирую реплики"
+                        EnginePhase.GENERATING -> "Перевожу"
+                    }
+                    val compact = when {
+                        tokens > 0 -> "$tokens ток."
+                        phase == EnginePhase.LOADING_MODEL -> "модель…"
+                        phase == EnginePhase.PREFILLING -> "анализ…"
+                        else -> "перевод…"
+                    }
+                    reportReaderStage(
+                        pageIndex, isPrefetchNow,
+                        TranslationStatus.Translating(
+                            modelName = spec.name,
+                            backendLabel = backendStr,
+                            bubbleCount = page.bubbles.size,
+                            generatedTokens = tokens,
+                            pageIndex = pageIndex,
+                            phaseLabel = phaseText,
+                            startedAtMs = startedAtMs,
+                            isPrefetch = false
+                        ),
+                        compact
+                    )
                 }
-                val compact = when {
-                    tokens > 0 -> "$tokens ток."
-                    phase == EnginePhase.LOADING_MODEL -> "модель…"
-                    phase == EnginePhase.PREFILLING -> "анализ…"
-                    else -> "перевод…"
-                }
-                reportReaderStage(
-                    pageIndex, isPrefetchNow,
-                    TranslationStatus.Translating(
+                onWorkerProgress?.invoke(
+                    WorkerTranslationUpdate(
+                        pageIndex = workerPageIndex,
+                        phase = phase,
                         modelName = spec.name,
                         backendLabel = backendStr,
-                        bubbleCount = page.bubbles.size,
-                        generatedTokens = tokens,
-                        pageIndex = pageIndex,
-                        phaseLabel = phaseText,
-                        startedAtMs = startedAtMs,
-                        isPrefetch = false
-                    ),
-                    compact
+                        bubbleDone = 0,
+                        bubbleTotal = page.bubbles.size,
+                        tokens = tokens
+                    )
                 )
             }
         } else null
@@ -1675,8 +2010,13 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
                     val initialPrefetch = isPrefetchNow()
                     activeLlmIsPrefetch = initialPrefetch
                     applyGpuPacing(engine, isPrefetch = initialPrefetch)
-                    if (spec.family == ModelFamily.PLAMO3) {
-                        engine.preparePrefix(Batch.PLAMO3_PREFIX, onProgress = progressListener)
+                    if (isPerBubbleModelFamily(spec.family)) {
+                        val staticPrefix = if (spec.family == ModelFamily.PLAMO3) {
+                            Batch.PLAMO3_PREFIX
+                        } else {
+                            Batch.buildGemma4SubPrefix(page.language, context)
+                        }
+                        engine.preparePrefix(staticPrefix, onProgress = progressListener)
                         var totalPrefillMs = 0L
                         var totalDecodeMs = 0L
                         var totalPromptTokens = 0
@@ -1684,69 +2024,89 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
                         var anyPrefixReused = false
                         var currentBubbleIdx = 0
                         val bubbleCount = page.bubbles.size
-                        val plamoProgress: EngineProgressListener? = if (pageIndex >= 0) {
+                        val perBubbleProgress: EngineProgressListener? = if (pageIndex >= 0 || onWorkerProgress != null) {
                             { phase, tokens ->
-                                val pos = "${currentBubbleIdx + 1}/$bubbleCount"
-                                val phaseText = when (phase) {
-                                    EnginePhase.LOADING_MODEL -> "Загружаю"
-                                    EnginePhase.PREPARING_PREFIX -> "Готовлю контекст"
-                                    EnginePhase.PREFILLING -> "Анализирую $pos"
-                                    EnginePhase.GENERATING -> "Перевожу $pos"
-                                }
-                                reportReaderStage(
-                                    pageIndex, isPrefetchNow,
-                                    TranslationStatus.Translating(
-                                        modelName = spec.name,
-                                        backendLabel = backendStr,
-                                        bubbleCount = bubbleCount,
-                                        generatedTokens = totalOutputTokens + tokens,
-                                        pageIndex = pageIndex,
-                                        phaseLabel = phaseText,
-                                        startedAtMs = startedAtMs,
-                                        isPrefetch = false
-                                    ),
-                                    pos
-                                )
-                            }
-                        } else null
-                        val translated = Batch.translatePlamo3(
-                            language = page.language,
-                            bubbles = page.bubbles,
-                            previousLines = context.previousLines,
-                            onBubbleStart = { idx, total ->
-                                currentBubbleIdx = idx
-                                val startedAsPrefetch = isPrefetchNow()
-                                activeLlmIsPrefetch = startedAsPrefetch
-                                val pacing = applyGpuPacing(engine, isPrefetch = startedAsPrefetch)
-                                if (idx > 0 && pacing.interBubblePauseMs > 0L) {
-                                    pauseBetweenBubblesInterruptibly(
-                                        pauseMs = pacing.interBubblePauseMs,
-                                        startedAsPrefetch = startedAsPrefetch,
-                                        isPrefetchNow = isPrefetchNow
-                                    )
-                                    val afterPrefetch = isPrefetchNow()
-                                    activeLlmIsPrefetch = afterPrefetch
-                                    applyGpuPacing(engine, isPrefetch = afterPrefetch)
-                                }
                                 if (pageIndex >= 0) {
-                                    val pos = "${idx + 1}/$total"
+                                    val pos = "${currentBubbleIdx + 1}/$bubbleCount"
+                                    val phaseText = when (phase) {
+                                        EnginePhase.LOADING_MODEL -> "Загружаю"
+                                        EnginePhase.PREPARING_PREFIX -> "Готовлю контекст"
+                                        EnginePhase.PREFILLING -> "Анализирую $pos"
+                                        EnginePhase.GENERATING -> "Перевожу $pos"
+                                    }
                                     reportReaderStage(
                                         pageIndex, isPrefetchNow,
                                         TranslationStatus.Translating(
                                             modelName = spec.name,
                                             backendLabel = backendStr,
-                                            bubbleCount = total,
-                                            generatedTokens = totalOutputTokens,
+                                            bubbleCount = bubbleCount,
+                                            generatedTokens = totalOutputTokens + tokens,
                                             pageIndex = pageIndex,
-                                            phaseLabel = "Перевожу $pos",
+                                            phaseLabel = phaseText,
                                             startedAtMs = startedAtMs,
                                             isPrefetch = false
                                         ),
                                         pos
                                     )
                                 }
+                                onWorkerProgress?.invoke(
+                                    WorkerTranslationUpdate(
+                                        pageIndex = workerPageIndex,
+                                        phase = phase,
+                                        modelName = spec.name,
+                                        backendLabel = backendStr,
+                                        bubbleDone = currentBubbleIdx,
+                                        bubbleTotal = bubbleCount,
+                                        tokens = totalOutputTokens + tokens
+                                    )
+                                )
                             }
-                        ) { dynamicPrompt, sampling ->
+                        } else null
+                        val onBubbleStart: (Int, Int) -> Unit = { idx, total ->
+                            currentBubbleIdx = idx
+                            val startedAsPrefetch = isPrefetchNow()
+                            activeLlmIsPrefetch = startedAsPrefetch
+                            val pacing = applyGpuPacing(engine, isPrefetch = startedAsPrefetch)
+                            if (idx > 0 && pacing.interBubblePauseMs > 0L) {
+                                pauseBetweenBubblesInterruptibly(
+                                    pauseMs = pacing.interBubblePauseMs,
+                                    startedAsPrefetch = startedAsPrefetch,
+                                    isPrefetchNow = isPrefetchNow
+                                )
+                                val afterPrefetch = isPrefetchNow()
+                                activeLlmIsPrefetch = afterPrefetch
+                                applyGpuPacing(engine, isPrefetch = afterPrefetch)
+                            }
+                            if (pageIndex >= 0) {
+                                val pos = "${idx + 1}/$total"
+                                reportReaderStage(
+                                    pageIndex, isPrefetchNow,
+                                    TranslationStatus.Translating(
+                                        modelName = spec.name,
+                                        backendLabel = backendStr,
+                                        bubbleCount = total,
+                                        generatedTokens = totalOutputTokens,
+                                        pageIndex = pageIndex,
+                                        phaseLabel = "Перевожу $pos",
+                                        startedAtMs = startedAtMs,
+                                        isPrefetch = false
+                                    ),
+                                    pos
+                                )
+                            }
+                            onWorkerProgress?.invoke(
+                                WorkerTranslationUpdate(
+                                    pageIndex = workerPageIndex,
+                                    phase = EnginePhase.PREFILLING,
+                                    modelName = spec.name,
+                                    backendLabel = backendStr,
+                                    bubbleDone = idx,
+                                    bubbleTotal = total,
+                                    tokens = totalOutputTokens
+                                )
+                            )
+                        }
+                        val runBubble: (String, SamplingConfig) -> String = { dynamicPrompt, sampling ->
                             val genPrefetch = isPrefetchNow()
                             activeLlmIsPrefetch = genPrefetch
                             applyGpuPacing(engine, isPrefetch = genPrefetch)
@@ -1755,7 +2115,7 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
                                 grammar = null,
                                 jsonSchema = null,
                                 sampling = sampling,
-                                onProgress = plamoProgress
+                                onProgress = perBubbleProgress
                             )
                             totalPrefillMs += result.stats.prefillMs
                             totalDecodeMs += result.stats.decodeMs
@@ -1763,6 +2123,22 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
                             totalOutputTokens += result.stats.outputTokens
                             if (result.stats.prefixReused) anyPrefixReused = true
                             result.text
+                        }
+                        val translated = if (spec.family == ModelFamily.PLAMO3) {
+                            Batch.translatePlamo3(
+                                language = page.language,
+                                bubbles = page.bubbles,
+                                previousLines = context.previousLines,
+                                onBubbleStart = onBubbleStart,
+                                generate = runBubble
+                            )
+                        } else {
+                            Batch.translateGemma4Sub(
+                                bubbles = page.bubbles,
+                                previousLines = context.previousLines,
+                                onBubbleStart = onBubbleStart,
+                                generate = runBubble
+                            )
                         }
                         _lastStats.value = GenerationStats(
                             backend = engine.activeBackend,
@@ -1834,29 +2210,50 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
         save: suspend (Int, TranslatedPage) -> Unit,
         onPageDone: (suspend (Int, TranslatedPage) -> Unit)?
     ) {
-        val options = TranslatorOptions.Builder()
-            .setSourceLanguage(requireNotNull(TranslateLanguage.fromLanguageTag(lang)))
-            .setTargetLanguage(TranslateLanguage.RUSSIAN)
-            .build()
-        Translation.getClient(options).use { client ->
-            _status.value = TranslationStatus.LoadingModel("ML Kit", "Google", focusPage)
-            client.downloadModelIfNeeded(DownloadConditions.Builder().build()).await()
+        var client: Translator? = null
+        try {
             for (item in pages) {
                 val isPrefetch = item.index != focusPage
+                val peek = loadCached(item.index)?.takeIf { it.language == lang }
+                if (peek != null && peek.profile != profile && hasTranslatableBubbles(peek.bubbles) && client == null) {
+                    if (warmEngine != null) Stages.exclusive { unloadWarmLocked() }
+                    val options = TranslatorOptions.Builder()
+                        .setSourceLanguage(requireNotNull(TranslateLanguage.fromLanguageTag(lang)))
+                        .setTargetLanguage(TranslateLanguage.RUSSIAN)
+                        .build()
+                    _status.value = TranslationStatus.LoadingModel("ML Kit", "Google", focusPage)
+                    client = Translation.getClient(options).also { created ->
+                        try {
+                            created.downloadModelIfNeeded(DownloadConditions.Builder().build()).await()
+                        } catch (t: Throwable) {
+                            runCatching { created.close() }
+                            throw t
+                        }
+                    }
+                }
                 val result = Stages.translateCached(
                     language = lang,
                     profile = profile,
                     loadCached = { loadCached(item.index) },
                     translate = { page ->
-                        if (!isPrefetch) {
-                            _status.value = TranslationStatus.Translating(
-                                modelName = "ML Kit",
-                                backendLabel = "Google",
-                                bubbleCount = page.bubbles.size,
-                                pageIndex = item.index
-                            )
+                        if (!hasTranslatableBubbles(page.bubbles)) {
+                            passThroughNonTranslatable(page.bubbles)
+                        } else {
+                            if (!isPrefetch) {
+                                _status.value = TranslationStatus.Translating(
+                                    modelName = "ML Kit",
+                                    backendLabel = "Google",
+                                    bubbleCount = page.bubbles.size,
+                                    pageIndex = item.index
+                                )
+                            }
+                            val activeClient = client
+                            if (activeClient != null) {
+                                translatePageWithMlKit(activeClient, page)
+                            } else {
+                                translateFast(page)
+                            }
                         }
-                        translatePageWithMlKit(client, page)
                     },
                     save = { save(item.index, it) }
                 )
@@ -1867,10 +2264,13 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
                     onPageDone?.invoke(item.index, result)
                 }
             }
+        } finally {
+            runCatching { client?.close() }
         }
     }
 
     private suspend fun translateFast(page: TranslatedPage): List<SpeechBubble> {
+        if (!hasTranslatableBubbles(page.bubbles)) return passThroughNonTranslatable(page.bubbles)
         val options = TranslatorOptions.Builder()
             .setSourceLanguage(requireNotNull(TranslateLanguage.fromLanguageTag(page.language)))
             .setTargetLanguage(TranslateLanguage.RUSSIAN)
@@ -1885,6 +2285,9 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
         translator: Translator,
         page: TranslatedPage
     ): List<SpeechBubble> = page.bubbles.map { bubble ->
+        if (!isTranslatableBubbleText(bubble.original)) {
+            return@map bubble.copy(ru = bubble.original.trim())
+        }
         val ru = translator.translate(bubble.original).await().trim()
         check(ru.isNotEmpty()) { "ML Kit вернул пустой перевод" }
         bubble.copy(ru = ru)
@@ -1894,6 +2297,6 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
         private const val TAG = "KomaTranslator"
         private const val DEFAULT_CTX = 2048
         private const val IDLE_UNLOAD_MS = 90_000L
-        private const val READER_CLOSED_UNLOAD_MS = 15_000L
+        private const val READER_CLOSED_UNLOAD_MS = 0L
     }
 }

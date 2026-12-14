@@ -690,7 +690,7 @@ class LiteRtEngine(context: Context? = null) : LlmEngine {
                         val config = EngineConfig(
                             modelPath = modelPath,
                             backend = backend,
-                            // Explicitly disable multimodal encoders (e.g. Gemma 4 E2B/E4B vision/audio) for text-only translation.
+                            // Explicitly disable multimodal encoders for text-only translation.
                             visionBackend = null,
                             audioBackend = null,
                             maxNumTokens = nCtx,
@@ -714,8 +714,8 @@ class LiteRtEngine(context: Context? = null) : LlmEngine {
                         val availAfterMb = availAfterBytes / (1024L * 1024L)
                         // Disable resident prefixConversation cloning for:
                         // 1) Hy-MT2/3 (template mismatch on preface-only render)
-                        // 2) Large >= 3 GiB models (e.g. Gemma 4 E4B: GPU prefill is ~1,293 tok/s = ~0.3s, whereas
-                        //    keeping a cloned 2nd Conversation doubles GPU KV-cache by +1.6-2.0 GB!)
+                        // 2) Large >= 3 GiB models (GPU prefill is ~0.3s, whereas keeping a cloned 2nd
+                        //    Conversation doubles GPU KV-cache by +1.6-2.0 GB!)
                         // 3) Low free RAM (< 5.5 GB available after load) to avoid doubling KV-cache buffers.
                         prefixCloningSupported = !isHyMtModelPath(modelPath) &&
                             modelBytes < PREFIX_CLONE_MAX_MODEL_BYTES &&
@@ -1205,7 +1205,7 @@ class LiteRtEngine(context: Context? = null) : LlmEngine {
         private const val TAG = "KomaLlm"
         private const val GENERATION_TIMEOUT_SEC = 120L
         private const val CANCEL_UNWIND_TIMEOUT_SEC = 3L
-        // Models >= 3.0 GiB (e.g. Gemma 4 E4B 3.41 GiB) prefill in ~0.3s on GPU, whereas resident prefix cloning
+        // Models >= 3.0 GiB prefill fast on GPU, whereas resident prefix cloning
         // keeps 2 live GPU Conversations simultaneously (+1.6-2.0 GB extra Graphics RAM).
         private const val PREFIX_CLONE_MAX_MODEL_BYTES = 3_000_000_000L
         private const val PREFIX_CLONE_MIN_AVAIL_RAM_BYTES = 5_500_000_000L

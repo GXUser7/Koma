@@ -9,15 +9,24 @@ import app.koma.reader.core.Manga
 import app.koma.reader.core.MangaSource
 import app.koma.reader.core.Page
 import app.koma.reader.ml.BurstPage
+import app.koma.reader.ml.EnginePhase
 import app.koma.reader.ml.GlossaryTerm
 import app.koma.reader.ml.MangaTranslator
 import app.koma.reader.ml.Stages
 import app.koma.reader.ml.TranslatedPage
 import app.koma.reader.ml.TranslationContext
+import app.koma.reader.ml.isPerBubbleProfile
 import app.koma.reader.ml.normalizeProfile
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -25,6 +34,28 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 
 private const val OCR_CHUNK_SIZE = 12
+
+data class TaskLiveInfo(
+    val text: String,
+    val indeterminate: Boolean = false
+)
+
+internal data class ChapterProgress(
+    val progress: Float,
+    val detail: String,
+    val subText: String? = null,
+    val expandedText: String? = null,
+    val indeterminate: Boolean = false
+)
+
+internal fun ocrProgressWeight(hasOcr: Boolean, language: String, profile: String): Float {
+    if (!hasOcr) return 0f
+    val isFast = profile == "fast"
+    return when {
+        language == "ja" -> if (isFast) 0.80f else 0.30f
+        else -> if (isFast) 0.65f else 0.15f
+    }
+}
 
 interface StorageHost {
     val storage: Storage
@@ -48,7 +79,21 @@ class Storage(context: Context) {
 
     internal val jobs = ChapterJobs(app, dao)
     private val notices = ChapterNotifications(app)
+    private val _liveTaskInfo = MutableStateFlow<Map<String, TaskLiveInfo>>(emptyMap())
+    val liveTaskInfo: StateFlow<Map<String, TaskLiveInfo>> = _liveTaskInfo.asStateFlow()
     private val chapterLocks = Array(32) { Mutex() }
+
+    internal fun updateTaskLiveInfo(taskKey: String, info: TaskLiveInfo) {
+        _liveTaskInfo.update { current ->
+            if (current[taskKey] == info) current else current + (taskKey to info)
+        }
+    }
+
+    internal fun clearTaskLiveInfo(taskKey: String) {
+        _liveTaskInfo.update { current ->
+            if (taskKey !in current) current else current - taskKey
+        }
+    }
     private val pageLocks = Array(64) { Mutex() }
     private fun lock(chapter: Chapter) = chapterLocks[chapter.key.hashCode() and 31]
     private fun pageDir(chapter: Chapter) = cache.resolve(pathId(chapter.key))
@@ -444,92 +489,249 @@ class Storage(context: Context) {
     }
 
     /**
-     * 2-pass chapter pre-translation for DownloadAndTranslateWorker:
+     * 2-pass chapter pre-translation for DownloadAndTranslateWorker (0%..100% dedicated to translation):
      * - Fails fast if the chosen translator model is not installed yet (never hangs on 3.6 GB download).
      * - Protects warm LLM from ON_STOP / TRIM_MEMORY_UI_HIDDEN via [MangaTranslator.runAsBackgroundWorker].
-     * - Pass 1: Burst-OCR uncached pages in chunks of 12, yielding to foreground Reader between chunks.
-     * - Pass 2: Translate every page sequentially in ONE warm LLM session + cached chapter prefix.
+     * - Pass 1: Burst-OCR uncached pages in chunks of 12, yielding to foreground Reader between chunks,
+     *   with live page-level progress (including ComicDetector pass for JA and direct ML Kit for EN/KO/ZH).
+     * - Pass 2: Translate every page sequentially in ONE warm LLM session + cached chapter prefix,
+     *   reporting model load, prefix prep, and live per-bubble / token updates.
      */
     internal suspend fun translateChapterStored(
         chapter: Chapter,
         pages: List<Page>,
-        onProgress: suspend (Float, String) -> Unit
+        onProgress: suspend (ChapterProgress) -> Unit
     ) = withContext(Dispatchers.IO) {
         val lang = chapter.language.lowercase().substringBefore('-')
         val profileId = normalizeProfile(profile())
         if (lang == "ru" || pages.isEmpty()) {
-            onProgress(1f, "Готово")
+            onProgress(ChapterProgress(1f, "Готово"))
+            return@withContext
+        }
+        if (pages.indices.all { idx -> isPageTranslated(chapter.key, idx, lang, profileId) }) {
+            onProgress(ChapterProgress(1f, "Готово · ${pages.size} / ${pages.size} стр."))
             return@withContext
         }
         translator.ensureTranslatorReadyForWorker(profileId)
         val source = requireNotNull(local.file(chapter)) { "Глава удалена" }
         val total = pages.size
+        val modelLabel = translator.translatorLabel(profileId)
+        val ocrEngineLabel = if (lang == "ja") "ComicDetector + Manga-OCR" else "ML Kit"
+
         translator.runAsBackgroundWorker {
             val needsOcr = pages.indices.filter { idx ->
                 dao.translation(chapter.key, idx)?.data?.language != lang
             }
-            // Pass 1 (0%..40%): Burst-OCR uncached pages in chunks of 12 temp files (~3-10 MB on disk)
-            // to avoid reopening ONNX/ML Kit every 2 pages while still yielding to foreground Reader.
-            if (needsOcr.isNotEmpty()) {
-                val dir = pageDir(chapter).apply { mkdirs() }
-                var ocrDone = 0
-                for (chunk in needsOcr.chunked(OCR_CHUNK_SIZE)) {
-                    ensureActive()
-                    Stages.yieldToForegroundIfWaiting()
-                    val extracted = mutableListOf<BurstPage>()
-                    try {
-                        for (idx in chunk) {
-                            ensureActive()
-                            val tmp = File.createTempFile("ocr_${idx}_", ".part", dir)
-                            extracted.add(BurstPage(idx, tmp))
-                            extractPage(source, pages, idx, tmp)
-                        }
-                        translator.ocrBatch(
-                            pages = extracted,
-                            language = lang,
-                            loadCached = { idx -> dao.translation(chapter.key, idx)?.data },
-                            save = { idx, data ->
-                                ensureActive()
-                                db.withTransaction {
-                                    dao.putTranslation(TranslatedPageEntity(chapter.key, idx, data))
-                                }
-                                ocrDone++
-                                onProgress(
-                                    (0.40f * ocrDone / needsOcr.size).coerceIn(0f, 0.40f),
-                                    "Поиск текста · $ocrDone / ${needsOcr.size} стр."
-                                )
-                            }
-                        )
-                    } finally {
-                        extracted.forEach { it.file.delete() }
-                    }
-                }
+            val ocrWeight = ocrProgressWeight(needsOcr.isNotEmpty(), lang, profileId)
+            val stage1Sub = "Поиск текста · 1/2"
+            val stage2Sub = if (needsOcr.isNotEmpty()) {
+                "Перевод ($modelLabel) · 2/2"
             } else {
-                onProgress(0.40f, "Перевод · 0 / $total стр.")
+                "Перевод ($modelLabel)"
             }
-            // Pass 2 (40%..100%): Translate all pages in ONE warm LLM session + prefix KV reuse.
-            var translatedCount = 0
-            translator.translateCachedPages(
-                pageIndices = pages.indices.toList(),
-                language = lang,
-                profile = profileId,
-                contextForPage = { idx -> translationContext(chapter, idx, lang) },
-                loadCached = { idx -> dao.translation(chapter.key, idx)?.data },
-                save = { idx, data ->
-                    ensureActive()
-                    db.withTransaction {
-                        dao.putTranslation(TranslatedPageEntity(chapter.key, idx, data))
+
+            coroutineScope {
+                val liveUpdates = Channel<ChapterProgress>(Channel.CONFLATED)
+                val pump = launch {
+                    for (update in liveUpdates) {
+                        onProgress(update)
                     }
-                },
-                onPageDone = { _, _ ->
-                    translatedCount++
-                    onProgress(
-                        (0.40f + 0.60f * translatedCount / total).coerceIn(0.40f, 1f),
-                        "Перевод · $translatedCount / $total стр."
-                    )
                 }
+                try {
+                    // Pass 1 (0%..ocrWeight): Burst-OCR uncached pages in chunks of 12 temp files (~3-10 MB on disk)
+                    // to avoid reopening ONNX/ML Kit every 2 pages while still yielding to foreground Reader.
+                    if (needsOcr.isNotEmpty()) {
+                        liveUpdates.trySend(
+                            ChapterProgress(
+                                progress = 0f,
+                                detail = "Поиск текста · 0 / ${needsOcr.size} стр.",
+                                subText = stage1Sub,
+                                expandedText = "Поиск текста · 0 / ${needsOcr.size} стр.\nДвижок: $ocrEngineLabel · страниц в главе: $total",
+                                indeterminate = true
+                            )
+                        )
+                        val dir = pageDir(chapter).apply { mkdirs() }
+                        val chunks = needsOcr.chunked(OCR_CHUNK_SIZE)
+                        var ocrDone = 0
+                        var totalBubblesFound = 0
+                        for ((chunkIdx, chunk) in chunks.withIndex()) {
+                            ensureActive()
+                            Stages.yieldToForegroundIfWaiting()
+                            val chunkBase = ocrDone
+                            val extracted = mutableListOf<BurstPage>()
+                            try {
+                                for (idx in chunk) {
+                                    ensureActive()
+                                    val tmp = File.createTempFile("ocr_${idx}_", ".part", dir)
+                                    extracted.add(BurstPage(idx, tmp))
+                                    extractPage(source, pages, idx, tmp)
+                                }
+                                translator.ocrBatch(
+                                    pages = extracted,
+                                    language = lang,
+                                    loadCached = { idx -> dao.translation(chapter.key, idx)?.data },
+                                    save = { idx, data ->
+                                        ensureActive()
+                                        db.withTransaction {
+                                            dao.putTranslation(TranslatedPageEntity(chapter.key, idx, data))
+                                        }
+                                        ocrDone++
+                                        totalBubblesFound += data.bubbles.size
+                                        val frac = (ocrWeight * ocrDone / needsOcr.size).coerceIn(0f, ocrWeight)
+                                        liveUpdates.trySend(
+                                            ChapterProgress(
+                                                progress = frac,
+                                                detail = "Поиск текста · $ocrDone / ${needsOcr.size} стр.",
+                                                subText = stage1Sub,
+                                                expandedText = "Поиск текста · $ocrDone / ${needsOcr.size} стр.\nДвижок: $ocrEngineLabel · найдено баблов: $totalBubblesFound"
+                                            )
+                                        )
+                                    },
+                                    onProgress = { stage, done, _ ->
+                                        if (stage == "detect") {
+                                            val pageNum = (chunkBase + done + 1).coerceAtMost(needsOcr.size)
+                                            if (lang == "ja") {
+                                                // For JA, Pass 1 ComicDetector runs across all pages in the chunk
+                                                // before Pass 2 Manga-OCR starts; advance smoothly through first half of chunk.
+                                                val subPages = chunkBase + (done + 0.5f) * 0.5f
+                                                val frac = (ocrWeight * subPages / needsOcr.size).coerceIn(0f, ocrWeight)
+                                                liveUpdates.trySend(
+                                                    ChapterProgress(
+                                                        progress = frac,
+                                                        detail = "Поиск баблов · $pageNum / ${needsOcr.size} стр.",
+                                                        subText = stage1Sub,
+                                                        expandedText = "Поиск баблов · $pageNum / ${needsOcr.size} стр.\nДвижок: $ocrEngineLabel · чанк ${chunkIdx + 1}/${chunks.size}"
+                                                    )
+                                                )
+                                            } else {
+                                                val frac = (ocrWeight * (chunkBase + done + 0.2f) / needsOcr.size).coerceIn(0f, ocrWeight)
+                                                liveUpdates.trySend(
+                                                    ChapterProgress(
+                                                        progress = frac,
+                                                        detail = "Поиск текста · $pageNum / ${needsOcr.size} стр.",
+                                                        subText = stage1Sub,
+                                                        expandedText = "Поиск текста · $pageNum / ${needsOcr.size} стр.\nДвижок: $ocrEngineLabel · найдено баблов: $totalBubblesFound"
+                                                    )
+                                                )
+                                            }
+                                        }
+                                    }
+                                )
+                            } finally {
+                                extracted.forEach { it.file.delete() }
+                            }
+                        }
+                    }
+
+                    // Pass 2 (ocrWeight..100%): Translate all pages in ONE warm LLM session + prefix KV reuse.
+                    var totalChapterBubbles = 0
+                    for (idx in pages.indices) {
+                        totalChapterBubbles += dao.translation(chapter.key, idx)?.data?.bubbles?.size ?: 0
+                    }
+                    liveUpdates.trySend(
+                        ChapterProgress(
+                            progress = ocrWeight,
+                            detail = "Перевод · 0 / $total стр.",
+                            subText = stage2Sub,
+                            expandedText = "Перевод · 0 / $total стр.\nМодель: $modelLabel · баблов в главе: $totalChapterBubbles",
+                            indeterminate = ocrWeight <= 0f
+                        )
+                    )
+                    var translatedCount = 0
+                    var doneChapterBubbles = 0
+                    translator.translateCachedPages(
+                        pageIndices = pages.indices.toList(),
+                        language = lang,
+                        profile = profileId,
+                        contextForPage = { idx -> translationContext(chapter, idx, lang) },
+                        loadCached = { idx -> dao.translation(chapter.key, idx)?.data },
+                        save = { idx, data ->
+                            ensureActive()
+                            db.withTransaction {
+                                dao.putTranslation(TranslatedPageEntity(chapter.key, idx, data))
+                            }
+                        },
+                        onPageDone = { _, data ->
+                            translatedCount++
+                            doneChapterBubbles += data.bubbles.size
+                            val frac = (ocrWeight + (1f - ocrWeight) * translatedCount / total).coerceIn(ocrWeight, 1f)
+                            liveUpdates.trySend(
+                                ChapterProgress(
+                                    progress = frac,
+                                    detail = "Перевод · $translatedCount / $total стр.",
+                                    subText = stage2Sub,
+                                    expandedText = "Перевод · $translatedCount / $total стр.\nМодель: $modelLabel · баблов: $doneChapterBubbles / $totalChapterBubbles"
+                                )
+                            )
+                        },
+                        onProgress = { update ->
+                            val pageNum = (update.pageIndex + 1).coerceIn(1, total)
+                            val shortModel = update.modelName
+                                .substringBefore(" ·")
+                                .substringBefore(" (")
+                                .trim()
+                                .ifBlank { modelLabel }
+                            val perBubble = isPerBubbleProfile(profileId)
+                            val bTotal = update.bubbleTotal.coerceAtLeast(0)
+                            val bFrac = if (perBubble && bTotal > 0) {
+                                (update.bubbleDone.toFloat() / bTotal).coerceIn(0f, 0.95f)
+                            } else 0f
+                            val frac = (ocrWeight + (1f - ocrWeight) * ((translatedCount + bFrac) / total))
+                                .coerceIn(ocrWeight, 0.99f)
+                            val (detail, expanded) = when (update.phase) {
+                                EnginePhase.LOADING_MODEL -> {
+                                    val title = if (profileId == "fast") {
+                                        "Проверка словаря ML Kit…"
+                                    } else {
+                                        "Загрузка модели $shortModel…"
+                                    }
+                                    title to "$title\nСтр. $pageNum / $total · баблов в главе: $totalChapterBubbles"
+                                }
+                                EnginePhase.PREPARING_PREFIX -> {
+                                    "Подготовка контекста · $shortModel" to
+                                        "Подготовка контекста · $shortModel (${update.backendLabel})\nСтр. $pageNum / $total · баблов: $doneChapterBubbles / $totalChapterBubbles"
+                                }
+                                EnginePhase.PREFILLING, EnginePhase.GENERATING -> {
+                                    val verb = if (update.phase == EnginePhase.PREFILLING) "Анализ" else "Перевод"
+                                    if (perBubble && bTotal > 0) {
+                                        val bCur = (update.bubbleDone + 1).coerceAtMost(bTotal)
+                                        val bubblesSoFar = (doneChapterBubbles + update.bubbleDone).coerceAtMost(totalChapterBubbles)
+                                        "$verb · стр. $pageNum/$total · бабл $bCur/$bTotal" to
+                                            "$verb · стр. $pageNum / $total · бабл $bCur / $bTotal\n$shortModel (${update.backendLabel}) · баблов: $bubblesSoFar / $totalChapterBubbles"
+                                    } else {
+                                        val suffix = when {
+                                            update.tokens > 0 -> " · ${update.tokens} ток."
+                                            bTotal > 0 -> " · $bTotal бабл."
+                                            else -> ""
+                                        }
+                                        "$verb · стр. $pageNum/$total$suffix" to
+                                            "$verb · стр. $pageNum / $total$suffix\n$shortModel (${update.backendLabel}) · баблов: $doneChapterBubbles / $totalChapterBubbles"
+                                    }
+                                }
+                            }
+                            liveUpdates.trySend(
+                                ChapterProgress(
+                                    progress = frac,
+                                    detail = detail,
+                                    subText = stage2Sub,
+                                    expandedText = expanded,
+                                    indeterminate = update.phase == EnginePhase.LOADING_MODEL || frac <= 0f
+                                )
+                            )
+                        }
+                    )
+                } finally {
+                    liveUpdates.close()
+                }
+                pump.join()
+            }
+            onProgress(
+                ChapterProgress(
+                    progress = 1f,
+                    detail = "Готово · $total / $total стр.",
+                    subText = stage2Sub
+                )
             )
-            onProgress(1f, "Готово · $total / $total стр.")
         }
     }
 
@@ -583,7 +785,7 @@ class Storage(context: Context) {
             task = task,
             chargingOnlySetting = charging(),
             isDeviceCharging = isDeviceCharging(app),
-            isChapterDownloaded = task.progress >= 0.5f || local.file(task.chapter) != null
+            isChapterDownloaded = local.file(task.chapter) != null
         )
 
     suspend fun enqueue(
@@ -596,19 +798,25 @@ class Storage(context: Context) {
         val ru = translate && !target.language.equals("ru", true)
         val stored = local.file(target) != null
         if (stored && !ru) return@withContext
-        val initialProgress = if (stored && ru) 0.5f else 0f
-        jobs.start(DownloadTask(target, ru, progress = initialProgress, immediate = now), this@Storage)
+        jobs.start(DownloadTask(target, ru, progress = 0f, immediate = now), this@Storage)
     }
 
     suspend fun now(task: DownloadTask) = enqueue(task.chapter, task.translate, now = true)
-    suspend fun pause(task: DownloadTask) = jobs.stop(task, pause = true, storage = this)
-    suspend fun cancel(task: DownloadTask) = jobs.stop(task, pause = false, storage = this)
+    suspend fun pause(task: DownloadTask) {
+        clearTaskLiveInfo(task.key)
+        jobs.stop(task, pause = true, storage = this)
+    }
+    suspend fun cancel(task: DownloadTask) {
+        clearTaskLiveInfo(task.key)
+        jobs.stop(task, pause = false, storage = this)
+    }
 
-    internal suspend fun store(chapter: Chapter, onPage: suspend (Float) -> Unit) = withContext(Dispatchers.IO) {
+    internal suspend fun store(chapter: Chapter, onPage: suspend (done: Int, total: Int) -> Unit) = withContext(Dispatchers.IO) {
         lock(chapter).withLock {
             if (local.file(chapter) == null) {
                 require(chapter.sourceId != "local") { "Книга удалена" }
                 val pages = pages(chapter)
+                onPage(0, pages.size)
                 val completed = AtomicInteger(0)
                 Cbz.write(books.chapterPath(chapter, "cbz"), pages.size) { index, tmp ->
                     currentCoroutineContext().ensureActive()
@@ -616,7 +824,7 @@ class Storage(context: Context) {
                     if (cached.isFile) cached.copyTo(tmp, overwrite = true) else download(pages[index], tmp)
                     currentCoroutineContext().ensureActive()
                     val done = completed.incrementAndGet()
-                    onPage(done.toFloat() / pages.size)
+                    onPage(done, pages.size)
                 }
             }
             db.withTransaction {

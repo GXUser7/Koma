@@ -122,6 +122,13 @@ class KomaModel(val app: KomaApp) : AndroidViewModel(app) {
         else -> sources.descriptors.find { it.id == id }?.name ?: id
     }
 
+    fun sourceLanguage(id: String): String? = when (id) {
+        "local", "anilist" -> null
+        "mangadex" -> "multi"
+        "remanga" -> "ru"
+        else -> sources.descriptors.find { it.id == id }?.language
+    }
+
     fun refresh(force: Boolean = true) {
         feedsJob?.cancel()
         feedsJob = viewModelScope.launch {
