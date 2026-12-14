@@ -307,6 +307,9 @@ FetchContent_Declare(llama_src
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 FetchContent_MakeAvailable(llama_src)
 
+include("${CMAKE_CURRENT_SOURCE_DIR}/patch_ggml_vulkan.cmake")
+koma_patch_ggml_vulkan("${llama_src_SOURCE_DIR}/ggml/src/ggml-vulkan/ggml-vulkan.cpp")
+
 add_library(koma_llama SHARED bridge.cpp)
 target_link_libraries(koma_llama PRIVATE llama ggml android log dl)
 target_link_options(koma_llama PRIVATE "-Wl,--exclude-libs,ALL")

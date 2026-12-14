@@ -17,6 +17,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -77,7 +78,9 @@ bool is_mali_gpu_device() {
         if (__system_property_get(key, prop) > 0) {
             std::string v(prop);
             std::transform(v.begin(), v.end(), v.begin(), ::tolower);
-            if (v.find("mali") != std::string::npos || v.find("zuma") != std::string::npos) {
+            if (v.find("mali") != std::string::npos ||
+                v.find("immortalis") != std::string::npos ||
+                v.find("zuma") != std::string::npos) {
                 return true;
             }
         }
@@ -89,12 +92,26 @@ void init_backends() {
     static std::once_flag once;
     std::call_once(once, [] {
         llama_log_set(android_log_callback, nullptr);
-        if (is_mali_gpu_device()) {
+        // Yield shared mobile GPU queues to Android SurfaceFlinger/HWUI and eliminate 100% CPU
+        // busy-spin fence waiting in ggml-vulkan (overwrite=0 preserves explicit test overrides).
+        setenv("GGML_VK_LOW_PRIORITY", "1", 0);
+        setenv("GGML_VK_NO_SPIN_WAIT", "1", 0);
+        const bool is_mali = is_mali_gpu_device();
+        if (is_mali) {
             // Mali-G715 (Pixel Tensor G4) cooperative-matrix Vulkan shaders cause severe prefill
-            // slowdowns / garbled output on longer prompts; disable coopmat before loading ggml-vulkan.
+            // slowdowns / garbled output on longer prompts; disable coopmat and keep submits small
+            // before loading ggml-vulkan.
             setenv("GGML_VK_DISABLE_COOPMAT", "1", 0);
-            __android_log_print(ANDROID_LOG_INFO, kLogTag, "Mali GPU detected: set GGML_VK_DISABLE_COOPMAT=1");
+            setenv("GGML_VK_MAX_NODES_PER_SUBMIT", "16", 0);
         }
+        __android_log_print(
+            ANDROID_LOG_INFO, kLogTag,
+            "Vulkan env defaults: LOW_PRIORITY=%s NO_SPIN_WAIT=%s mali=%d DISABLE_COOPMAT=%s MAX_NODES=%s",
+            getenv("GGML_VK_LOW_PRIORITY") ? getenv("GGML_VK_LOW_PRIORITY") : "(unset)",
+            getenv("GGML_VK_NO_SPIN_WAIT") ? getenv("GGML_VK_NO_SPIN_WAIT") : "(unset)",
+            is_mali ? 1 : 0,
+            getenv("GGML_VK_DISABLE_COOPMAT") ? getenv("GGML_VK_DISABLE_COOPMAT") : "(unset)",
+            getenv("GGML_VK_MAX_NODES_PER_SUBMIT") ? getenv("GGML_VK_MAX_NODES_PER_SUBMIT") : "(unset)");
 #ifdef GGML_BACKEND_DL
         Dl_info info{};
         if (dladdr(reinterpret_cast<void *>(&init_backends), &info) != 0 && info.dli_fname != nullptr) {
@@ -219,12 +236,15 @@ struct Session {
     int active_backend{0}; // 0 = LLAMA_CPU, 1 = LLAMA_OPENCL, 2 = LLAMA_VULKAN
     std::atomic<int> desired_threads{0};
     std::atomic<int> desired_threads_batch{0};
+    std::atomic<int> token_delay_ms{0};
     int applied_threads{0};
     int applied_threads_batch{0};
 
     std::vector<llama_token> prefix_tokens;
     std::vector<uint8_t> prefix_partial_state;
+    std::vector<llama_token> kv_tokens;
     bool prefix_ready{false};
+    bool is_pure_kv_model{false};
 
     ~Session() {
         if (ctx) {
@@ -258,8 +278,10 @@ struct Session {
             int n_ctx = requested_ctx > 0 ? requested_ctx : 2048;
             if (train_ctx > 0 && n_ctx > train_ctx) n_ctx = train_ctx;
             cp.n_ctx = static_cast<uint32_t>(n_ctx);
-            cp.n_batch = 512;
-            cp.n_ubatch = 256;
+            const bool is_vulkan = (backend_code == 2);
+            // Shorter Vulkan microbatches keep each mobile GPU prefill dispatch under a few ms.
+            cp.n_batch = is_vulkan ? 256 : 512;
+            cp.n_ubatch = is_vulkan ? 64 : 256;
             const int threads = detect_perf_threads();
             cp.n_threads = threads;
             cp.n_threads_batch = threads;
@@ -273,6 +295,7 @@ struct Session {
             model = std::move(m);
             ctx = std::move(c);
             active_backend = backend_code;
+            is_pure_kv_model = !llama_model_is_recurrent(model.get()) && !llama_model_is_hybrid(model.get());
             applied_threads = threads;
             applied_threads_batch = threads;
             desired_threads.store(threads, std::memory_order_relaxed);
@@ -281,8 +304,9 @@ struct Session {
             const char * bname = backend_code == 2 ? "VULKAN" : (backend_code == 1 ? "OPENCL" : "CPU");
             __android_log_print(
                 ANDROID_LOG_INFO, kLogTag,
-                "Session ready: backend=%s threads=%d n_ctx=%u kv=(%d,%d) repack=%d",
-                bname, threads, cp.n_ctx, (int)type_k, (int)type_v, mp.use_extra_bufts ? 1 : 0);
+                "Session ready: backend=%s threads=%d n_ctx=%u n_batch=%u n_ubatch=%u kv=(%d,%d) pure_kv=%d repack=%d",
+                bname, threads, cp.n_ctx, cp.n_batch, cp.n_ubatch, (int)type_k, (int)type_v,
+                is_pure_kv_model ? 1 : 0, mp.use_extra_bufts ? 1 : 0);
             return true;
         };
 
@@ -292,8 +316,12 @@ struct Session {
                 || try_init(adreno_dev, 1, GGML_TYPE_Q8_0, GGML_TYPE_F16);
         }
         if (!ok && vulkan_dev != nullptr) {
-            ok = try_init(vulkan_dev, 2, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0)
-                || try_init(vulkan_dev, 2, GGML_TYPE_F16, GGML_TYPE_F16);
+            // Prefer F16 KV on Vulkan (especially Mali): in ggml-vulkan.cpp, F16 unlocks fused
+            // RoPE+SET_ROWS writes (ggml_vk_can_fuse_rope_set_rows rejects Q8_0), skips per-layer
+            // Q8_0->F16 prefill scratch/dequant-transpose (use_dequant_kv), and runs Mali's native
+            // FP16 FA_SCALAR shader directly (~50-130 MB KV at n_ctx=2048). Fallback to Q8_0 if OOM.
+            ok = try_init(vulkan_dev, 2, GGML_TYPE_F16, GGML_TYPE_F16)
+                || try_init(vulkan_dev, 2, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
         }
         if (!ok) {
             ok = try_init(cpu_dev, 0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0)
@@ -323,6 +351,24 @@ struct Session {
             llama_set_n_threads(ctx.get(), static_cast<int32_t>(t), static_cast<int32_t>(tb));
             applied_threads = t;
             applied_threads_batch = tb;
+        }
+    }
+
+    void set_token_delay_ms(int delay_ms) {
+        token_delay_ms.store(std::clamp(delay_ms, 0, 200), std::memory_order_release);
+    }
+
+    void sleep_cancellable_ms(JNIEnv * env, jobject thread, jmethodID isInterrupted) const {
+        const auto start = std::chrono::steady_clock::now();
+        for (;;) {
+            check_cancelled(env, thread, isInterrupted);
+            const int target_ms = token_delay_ms.load(std::memory_order_acquire);
+            if (target_ms <= 0) break;
+            const int64_t elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start).count();
+            const int64_t remaining = static_cast<int64_t>(target_ms) - elapsed_ms;
+            if (remaining <= 0) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(std::min<int64_t>(remaining, 5)));
         }
     }
 
@@ -390,6 +436,7 @@ struct Session {
         apply_pending_threads_locked();
         prefix_tokens.clear();
         prefix_partial_state.clear();
+        kv_tokens.clear();
         prefix_ready = false;
         llama_memory_clear(llama_get_memory(ctx.get()), true);
 
@@ -410,11 +457,14 @@ struct Session {
         }
         snapshot_partial_prefix_state();
         prefix_tokens.assign(tokens.begin(), tokens.begin() + n);
+        if (is_pure_kv_model) {
+            kv_tokens = prefix_tokens;
+        }
         prefix_ready = true;
         __android_log_print(
             ANDROID_LOG_INFO, kLogTag,
-            "Prefix cached: %d tokens, partial_state=%zu bytes",
-            n, prefix_partial_state.size());
+            "Prefix cached: %d tokens, partial_state=%zu bytes, pure_kv=%d",
+            n, prefix_partial_state.size(), is_pure_kv_model ? 1 : 0);
         return true;
     }
 
@@ -422,6 +472,7 @@ struct Session {
         reused = false;
         auto mem = llama_get_memory(ctx.get());
         if (!prefix_ready || prefix_tokens.empty()) {
+            kv_tokens.clear();
             llama_memory_clear(mem, true);
             return 0;
         }
@@ -439,19 +490,29 @@ struct Session {
         }
         if (ok && llama_memory_seq_pos_max(mem, 0) == p_len - 1) {
             reused = true;
+            if (is_pure_kv_model) {
+                kv_tokens = prefix_tokens;
+            } else {
+                kv_tokens.clear();
+            }
             return static_cast<int>(prefix_tokens.size());
         }
 
         __android_log_print(ANDROID_LOG_WARN, kLogTag, "Prefix restore fallback: re-prefilling %zu tokens", prefix_tokens.size());
+        kv_tokens.clear();
         llama_memory_clear(mem, true);
         if (!decode_tokens(prefix_tokens.data(), static_cast<int>(prefix_tokens.size()), 0, false, env, thread, isInterrupted)) {
             prefix_ready = false;
             prefix_tokens.clear();
             prefix_partial_state.clear();
+            kv_tokens.clear();
             llama_memory_clear(mem, true);
             return 0;
         }
         snapshot_partial_prefix_state();
+        if (is_pure_kv_model) {
+            kv_tokens = prefix_tokens;
+        }
         return static_cast<int>(prefix_tokens.size());
     }
 
@@ -506,24 +567,109 @@ struct Session {
         const int capacity = static_cast<int>(llama_n_ctx(ctx.get()));
 
         const auto t_prefill_start = std::chrono::steady_clock::now();
-        bool prefix_reused = false;
-        const int start_pos = restore_prefix(prefix_reused, env, thread, isInterrupted);
+        auto mem = llama_get_memory(ctx.get());
 
+        const bool has_prefix = prefix_ready && !prefix_tokens.empty();
         std::vector<llama_token> dyn_tokens(static_cast<size_t>(capacity));
         const int dyn_n = llama_tokenize(
             vocab, dynamic_prompt.data(), static_cast<int32_t>(dynamic_prompt.size()),
-            dyn_tokens.data(), capacity, /*add_special=*/(start_pos == 0), /*parse_special=*/true);
-        if (dyn_n <= 0 || start_pos + dyn_n >= capacity - 16) {
+            dyn_tokens.data(), capacity, /*add_special=*/!has_prefix, /*parse_special=*/true);
+        const int prefix_n = has_prefix ? static_cast<int>(prefix_tokens.size()) : 0;
+        if (dyn_n <= 0 || prefix_n + dyn_n >= capacity - 16) {
             if (stats_out) {
                 for (int i = 0; i < 7; ++i) stats_out[i] = 0;
                 stats_out[2] = std::max(0, dyn_n);
-                stats_out[4] = prefix_reused ? 1 : 0;
+                stats_out[4] = 0;
             }
             return {};
         }
 
-        if (!decode_tokens(dyn_tokens.data(), dyn_n, start_pos, /*request_last_logit=*/true, env, thread, isInterrupted)) {
-            throw std::runtime_error("llama.cpp prompt decode failed");
+        std::vector<llama_token> target_tokens;
+        target_tokens.reserve(static_cast<size_t>(prefix_n + dyn_n));
+        if (has_prefix) {
+            target_tokens.insert(target_tokens.end(), prefix_tokens.begin(), prefix_tokens.end());
+        }
+        target_tokens.insert(target_tokens.end(), dyn_tokens.begin(), dyn_tokens.begin() + dyn_n);
+
+        bool prefix_reused = false;
+        int start_pos = 0;
+        int lcp_reused = 0;
+        bool used_lcp = false;
+
+        // Automatic Longest Common Prefix (LCP) KV cache reuse for pure-KV models (including SWA
+        // Transformers like PLaMo-3 2B where LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY snapshots SWA layers
+        // while swa_full=true keeps all [0..pos_max] cells intact, verified via seq_pos_min == 0).
+        // Recurrent/hybrid models fall through to restore_prefix() using partial_state snapshots.
+        if (is_pure_kv_model && !kv_tokens.empty() && target_tokens.size() > 1) {
+            const size_t max_match = std::min(kv_tokens.size(), target_tokens.size() - 1);
+            size_t lcp = 0;
+            while (lcp < max_match && kv_tokens[lcp] == target_tokens[lcp]) {
+                ++lcp;
+            }
+            if (lcp > 0) {
+                const llama_pos cur_min = llama_memory_seq_pos_min(mem, 0);
+                const llama_pos cur_max = llama_memory_seq_pos_max(mem, 0);
+                if (cur_min == 0 && cur_max >= static_cast<llama_pos>(lcp) - 1) {
+                    const bool rm_ok = llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(lcp), -1);
+                    if (rm_ok &&
+                        llama_memory_seq_pos_min(mem, 0) == 0 &&
+                        llama_memory_seq_pos_max(mem, 0) == static_cast<llama_pos>(lcp) - 1) {
+                        used_lcp = true;
+                        prefix_reused = true;
+                        lcp_reused = static_cast<int>(lcp);
+                        start_pos = lcp_reused;
+                        kv_tokens.resize(lcp);
+                    } else {
+                        kv_tokens.clear();
+                    }
+                }
+            }
+        }
+
+        if (!used_lcp) {
+            start_pos = restore_prefix(prefix_reused, env, thread, isInterrupted);
+            if (prefix_reused) {
+                lcp_reused = start_pos;
+            }
+            if (has_prefix && start_pos == 0) {
+                // Prefix restore fallback cleared prefix_tokens; re-tokenize dynamic_prompt standalone.
+                const int standalone_n = llama_tokenize(
+                    vocab, dynamic_prompt.data(), static_cast<int32_t>(dynamic_prompt.size()),
+                    dyn_tokens.data(), capacity, /*add_special=*/true, /*parse_special=*/true);
+                if (standalone_n <= 0 || standalone_n >= capacity - 16) {
+                    if (stats_out) {
+                        for (int i = 0; i < 7; ++i) stats_out[i] = 0;
+                        stats_out[2] = std::max(0, standalone_n);
+                        stats_out[4] = 0;
+                    }
+                    return {};
+                }
+                target_tokens.assign(dyn_tokens.begin(), dyn_tokens.begin() + standalone_n);
+            }
+        }
+
+        const int total_prompt_tokens = static_cast<int>(target_tokens.size());
+        const int decode_count = total_prompt_tokens - start_pos;
+        if (decode_count <= 0) {
+            kv_tokens.clear();
+            throw std::runtime_error("Invalid prompt decode length");
+        }
+
+        try {
+            if (!decode_tokens(
+                    target_tokens.data() + start_pos, decode_count, start_pos,
+                    /*request_last_logit=*/true, env, thread, isInterrupted)) {
+                kv_tokens.clear();
+                throw std::runtime_error("llama.cpp prompt decode failed");
+            }
+        } catch (...) {
+            kv_tokens.clear();
+            throw;
+        }
+        if (is_pure_kv_model) {
+            kv_tokens = target_tokens;
+        } else {
+            kv_tokens.clear();
         }
         const auto t_prefill_end = std::chrono::steady_clock::now();
         emit_progress(1, 0);
@@ -562,7 +708,7 @@ struct Session {
         }
 
         const int token_budget = (max_tokens > 0) ? max_tokens : 512;
-        const int max_pos = std::min(capacity, start_pos + dyn_n + token_budget);
+        const int max_pos = std::min(capacity, total_prompt_tokens + token_budget);
 
         std::vector<llama_token_data> candidates;
         candidates.reserve(static_cast<size_t>(n_vocab));
@@ -575,7 +721,7 @@ struct Session {
             ~StepBatchGuard() { llama_batch_free(b); }
         } step_guard{step_batch};
 
-        int cur_pos = start_pos + dyn_n;
+        int cur_pos = total_prompt_tokens;
         int generated = 0;
         int64_t sample_us = 0;
         int grmr_rejects = 0;
@@ -671,6 +817,9 @@ struct Session {
             // Note: size == 0 for non-EOG special tokens continues decoding rather than aborting JSON mid-stream.
 
             if (cur_pos + 1 < max_pos) {
+                if (active_backend != 0 && token_delay_ms.load(std::memory_order_acquire) > 0) {
+                    sleep_cancellable_ms(env, thread, isInterrupted);
+                }
                 step_batch.n_tokens = 1;
                 step_batch.token[0] = token;
                 step_batch.pos[0] = cur_pos;
@@ -678,8 +827,12 @@ struct Session {
                 step_batch.seq_id[0][0] = 0;
                 step_batch.logits[0] = 1;
                 if (llama_decode(ctx.get(), step_batch) != 0) {
+                    kv_tokens.clear();
                     check_cancelled(env, thread, isInterrupted);
                     throw std::runtime_error("llama.cpp token decode failed");
+                }
+                if (is_pure_kv_model) {
+                    kv_tokens.push_back(token);
                 }
             }
         }
@@ -690,14 +843,14 @@ struct Session {
         const int64_t sample_ms = sample_us / 1000;
         __android_log_print(
             ANDROID_LOG_INFO, kLogTag,
-            "generate done: prefill=%lldms (%d tok, reused=%d) decode=%lldms (%d tok) sample=%lldms grmrRejects=%d fullScans=%d",
-            static_cast<long long>(prefill_ms), dyn_n, prefix_reused ? 1 : 0,
+            "generate done: prefill=%lldms (new=%d reused=%d total=%d prefixReused=%d) decode=%lldms (%d tok) sample=%lldms grmrRejects=%d fullScans=%d",
+            static_cast<long long>(prefill_ms), decode_count, lcp_reused, total_prompt_tokens, prefix_reused ? 1 : 0,
             static_cast<long long>(decode_ms), generated,
             static_cast<long long>(sample_ms), grmr_rejects, grmr_full_scans);
         if (stats_out) {
             stats_out[0] = prefill_ms;
             stats_out[1] = decode_ms;
-            stats_out[2] = dyn_n;
+            stats_out[2] = decode_count;
             stats_out[3] = generated;
             stats_out[4] = prefix_reused ? 1 : 0;
             stats_out[5] = sample_ms;
@@ -856,6 +1009,15 @@ Java_app_koma_reader_ml_LlamaNative_nativeSetThreads(
 ) {
     if (auto s = lookup_session(static_cast<int64_t>(handle))) {
         s->set_threads(static_cast<int>(nThreads), static_cast<int>(nThreadsBatch));
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_app_koma_reader_ml_LlamaNative_nativeSetTokenDelayMs(
+    JNIEnv *, jobject, jlong handle, jint delayMs
+) {
+    if (auto s = lookup_session(static_cast<int64_t>(handle))) {
+        s->set_token_delay_ms(static_cast<int>(delayMs));
     }
 }
 

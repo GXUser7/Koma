@@ -29,9 +29,17 @@ internal object Batch {
     internal const val HY_ASSISTANT = "<\uFF5Chy_Assistant\uFF5C>"
 
     // PFML3 native prefix for PLaMo-3 Translate 2B.
-    // CRITICAL: MUST NOT start with "<|plamo:bos|>" because bridge.cpp:304 tokenizes prefix
+    // CRITICAL: MUST NOT start with "<|plamo:bos|>" because bridge.cpp tokenizes prefix
     // with add_special=true, parse_special=true (adding <|plamo:bos|> would cause double BOS [1, 1]!).
     internal const val PLAMO3_PREFIX = "<|plamo:tag|>dataset<|plamo:msg|>translation"
+    internal const val PLAMO3_PREV_PAGE_SEED_PAIRS = 2
+    internal const val PLAMO3_MAX_HISTORY_PAIRS = 12
+    internal const val PLAMO3_MAX_HISTORY_CHARS = 2200
+    internal const val PLAMO3_HISTORY_ITEM_MAX_CHARS = 160
+
+    private const val PLAMO3_INPUT_PREFIX = "<|plamo:tag|>input<|plamo:key|>lang<|plamo:val|>"
+    private const val PLAMO3_MSG_TAG = "<|plamo:msg|>"
+    private const val PLAMO3_OUTPUT_PREFIX = "<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>ru<|plamo:msg|>"
 
     /**
      * Freeze every bubble ID, array length, and order in GBNF, and bound each string
@@ -218,7 +226,7 @@ internal object Batch {
                     PLAMO3_PREFIX to buildPlamo3Dynamic(
                         language = language,
                         src = bubbles.firstOrNull()?.original.orEmpty(),
-                        history = context.previousLines
+                        history = context.previousLines.takeLast(PLAMO3_PREV_PAGE_SEED_PAIRS)
                     )
                 }
                 else -> {
@@ -278,30 +286,76 @@ internal object Batch {
             .replace(multiSpaceRegex, " ")
             .trim()
 
+    private fun plamo3TurnLength(lang: String, cleanSrc: String, cleanRu: String): Int =
+        PLAMO3_INPUT_PREFIX.length + lang.length + PLAMO3_MSG_TAG.length + cleanSrc.length +
+            PLAMO3_OUTPUT_PREFIX.length + cleanRu.length
+
+    private fun compactPlamo3HistoryIfNeeded(
+        lang: String,
+        history: MutableList<Pair<String, String>>,
+        maxPairs: Int = PLAMO3_MAX_HISTORY_PAIRS,
+        maxChars: Int = PLAMO3_MAX_HISTORY_CHARS,
+        resetKeepPairs: Int = PLAMO3_PREV_PAGE_SEED_PAIRS
+    ) {
+        var totalChars = history.sumOf { (s, r) -> plamo3TurnLength(lang, s, r) }
+        if (history.size <= maxPairs && totalChars <= maxChars) return
+        // Compact once to the last `resetKeepPairs` turns rather than popping index 0 on every bubble,
+        // so subsequent bubbles resume append-only KV LCP prefix reuse safely inside n_ctx=2048.
+        val keep = history.takeLast(resetKeepPairs.coerceIn(0, maxPairs.coerceAtLeast(0))).toMutableList()
+        totalChars = keep.sumOf { (s, r) -> plamo3TurnLength(lang, s, r) }
+        while (keep.isNotEmpty() && totalChars > maxChars) {
+            val removed = keep.removeAt(0)
+            totalChars -= plamo3TurnLength(lang, removed.first, removed.second)
+        }
+        history.clear()
+        history.addAll(keep)
+    }
+
     /**
-     * Build the dynamic PFML3 multi-turn sliding-context prompt for PLaMo-3 Translate 2B
-     * (up to 4 preceding `(src, ru)` pairs + current bubble), matching `run_hf_candidates.py`.
+     * Build the dynamic PFML3 multi-turn prompt for PLaMo-3 Translate 2B.
+     * Preserves the full append-only intra-page [history] up to [maxHistoryPairs] / [maxHistoryChars]
+     * so llama.cpp KV cache Longest Common Prefix (LCP) reuse avoids redundant per-bubble prefill.
      */
     fun buildPlamo3Dynamic(
         language: String,
         src: String,
-        history: List<Pair<String, String>> = emptyList()
+        history: List<Pair<String, String>> = emptyList(),
+        maxHistoryPairs: Int = PLAMO3_MAX_HISTORY_PAIRS,
+        maxHistoryChars: Int = PLAMO3_MAX_HISTORY_CHARS
     ): String {
         val lang = language.lowercase().substringBefore('-')
-        val sb = StringBuilder(512)
-        for ((prevSrc, prevRu) in history.takeLast(4)) {
-            val cleanSrc = escapePlamoControl(prevSrc).take(160)
-            val cleanRu = escapePlamoControl(prevRu).take(160)
-            if (cleanSrc.isNotEmpty() && cleanRu.isNotEmpty()) {
-                sb.append("<|plamo:tag|>input<|plamo:key|>lang<|plamo:val|>").append(lang)
-                    .append("<|plamo:msg|>").append(cleanSrc)
-                sb.append("<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>ru")
-                    .append("<|plamo:msg|>").append(cleanRu)
+        val cleanCurrent = escapePlamoControl(src)
+        val cleaned = ArrayList<Pair<String, String>>(history.size)
+        if (maxHistoryPairs > 0 && maxHistoryChars > 0) {
+            for ((prevSrc, prevRu) in history) {
+                val cleanSrc = escapePlamoControl(prevSrc).take(PLAMO3_HISTORY_ITEM_MAX_CHARS)
+                val cleanRu = escapePlamoControl(prevRu).take(PLAMO3_HISTORY_ITEM_MAX_CHARS)
+                if (cleanSrc.isNotEmpty() && cleanRu.isNotEmpty()) {
+                    cleaned.add(cleanSrc to cleanRu)
+                }
             }
         }
-        sb.append("<|plamo:tag|>input<|plamo:key|>lang<|plamo:val|>").append(lang)
-            .append("<|plamo:msg|>").append(escapePlamoControl(src))
-        sb.append("<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>ru<|plamo:msg|>")
+        val startByPairs = (cleaned.size - maxHistoryPairs.coerceAtLeast(0)).coerceAtLeast(0)
+        val bounded = cleaned.subList(startByPairs, cleaned.size)
+        val extraCurrentChars = (cleanCurrent.length - PLAMO3_HISTORY_ITEM_MAX_CHARS).coerceAtLeast(0)
+        val effectiveMaxChars = (maxHistoryChars - extraCurrentChars).coerceAtLeast(0)
+        var firstIdx = 0
+        var totalChars = bounded.sumOf { (s, r) -> plamo3TurnLength(lang, s, r) }
+        while (firstIdx < bounded.size && totalChars > effectiveMaxChars) {
+            val (s, r) = bounded[firstIdx]
+            totalChars -= plamo3TurnLength(lang, s, r)
+            firstIdx++
+        }
+        val sb = StringBuilder(totalChars + cleanCurrent.length + 140)
+        for (i in firstIdx until bounded.size) {
+            val (cleanSrc, cleanRu) = bounded[i]
+            sb.append(PLAMO3_INPUT_PREFIX).append(lang)
+                .append(PLAMO3_MSG_TAG).append(cleanSrc)
+            sb.append(PLAMO3_OUTPUT_PREFIX).append(cleanRu)
+        }
+        sb.append(PLAMO3_INPUT_PREFIX).append(lang)
+            .append(PLAMO3_MSG_TAG).append(cleanCurrent)
+        sb.append(PLAMO3_OUTPUT_PREFIX)
         return sb.toString()
     }
 
@@ -344,8 +398,11 @@ internal object Batch {
     }
 
     /**
-     * Translate a page bubble-by-bubble with PLaMo-3 using a sliding 4-pair history window,
-     * retrying any blank, looped, or CJK-leaking bubble once with [plamo3Sampling](retry = true).
+     * Translate a page bubble-by-bubble with PLaMo-3 using append-only intra-page history
+     * (seeded from up to 2 preceding-page pairs) so KV cache LCP reuse stays intact across
+     * the page, compacting only if context exceeds [PLAMO3_MAX_HISTORY_PAIRS] or
+     * [PLAMO3_MAX_HISTORY_CHARS], and retrying any blank, looped, or CJK-leaking bubble once
+     * with [plamo3Sampling](retry = true).
      */
     fun translatePlamo3(
         language: String,
@@ -355,11 +412,17 @@ internal object Batch {
         generate: (dynamicPrompt: String, sampling: SamplingConfig) -> String
     ): List<SpeechBubble> {
         if (bubbles.isEmpty()) return emptyList()
-        val history = previousLines.takeLast(4).toMutableList()
+        val lang = language.lowercase().substringBefore('-')
+        val history = previousLines.mapNotNull { (prevSrc, prevRu) ->
+            val cleanSrc = escapePlamoControl(prevSrc).take(PLAMO3_HISTORY_ITEM_MAX_CHARS)
+            val cleanRu = escapePlamoControl(prevRu).take(PLAMO3_HISTORY_ITEM_MAX_CHARS)
+            if (cleanSrc.isNotEmpty() && cleanRu.isNotEmpty()) cleanSrc to cleanRu else null
+        }.takeLast(PLAMO3_PREV_PAGE_SEED_PAIRS).toMutableList()
+        compactPlamo3HistoryIfNeeded(lang, history)
         val results = ArrayList<SpeechBubble>(bubbles.size)
         for ((idx, bubble) in bubbles.withIndex()) {
             onBubbleStart?.invoke(idx, bubbles.size)
-            val dynamic = buildPlamo3Dynamic(language, bubble.original, history)
+            val dynamic = buildPlamo3Dynamic(lang, bubble.original, history)
             val first = parsePlamo3Output(generate(dynamic, plamo3Sampling(retry = false)))
             val firstBad = first.isBlank() || hasRepetitionLoop(first) || hasCjkLeak(first)
             val finalRu = if (!firstBad) {
@@ -385,8 +448,12 @@ internal object Batch {
             }
             check(finalRu.isNotBlank()) { "PLaMo-3 вернула пустой перевод" }
             if (!hasCjkLeak(finalRu) && !hasRepetitionLoop(finalRu)) {
-                history.add(escapePlamoControl(bubble.original) to finalRu)
-                if (history.size > 4) history.removeAt(0)
+                val cleanSrc = escapePlamoControl(bubble.original).take(PLAMO3_HISTORY_ITEM_MAX_CHARS)
+                val cleanRu = escapePlamoControl(finalRu).take(PLAMO3_HISTORY_ITEM_MAX_CHARS)
+                if (cleanSrc.isNotEmpty() && cleanRu.isNotEmpty()) {
+                    history.add(cleanSrc to cleanRu)
+                    compactPlamo3HistoryIfNeeded(lang, history)
+                }
             }
             results.add(bubble.copy(ru = finalRu))
         }

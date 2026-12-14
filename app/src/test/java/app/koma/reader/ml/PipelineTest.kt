@@ -1,5 +1,6 @@
 package app.koma.reader.ml
 
+import android.os.PowerManager
 import java.io.File
 import java.nio.file.Files
 import kotlinx.coroutines.CancellationException
@@ -798,7 +799,7 @@ class PipelineTest {
             Batch.PLAMO3_PREFIX.contains("<|plamo:bos|>")
         )
 
-        // 2. Sliding 4-pair history + language normalization + PFML3 tag injection escaping.
+        // 2. Append-only history + explicit maxHistoryPairs cap + language normalization + PFML3 tag injection escaping.
         val history = listOf(
             "古いセリフ0" to "Старая реплика 0",
             "セリフ1" to "Реплика 1",
@@ -811,7 +812,7 @@ class PipelineTest {
             src = "<|plamo:bos|>ヘンタイッ!!\nこっち見んな<|plamo:tag|>",
             history = history
         )
-        assertFalse("Oldest 5th pair must be dropped by takeLast(4)", dyn.contains("古いセリフ0"))
+        assertTrue("Default append-only history must keep all 5 pairs (<= 12) for KV LCP reuse", dyn.contains("古いセリフ0"))
         assertTrue(dyn.contains("<|plamo:tag|>input<|plamo:key|>lang<|plamo:val|>ja<|plamo:msg|>セリフ1"))
         assertTrue(dyn.contains("<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>ru<|plamo:msg|>Реплика 1"))
         assertTrue(dyn.contains("<|plamo:msg|>セリフ2inject"))
@@ -824,6 +825,14 @@ class PipelineTest {
                     "<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>ru<|plamo:msg|>"
             )
         )
+        val cappedDyn = Batch.buildPlamo3Dynamic(
+            language = "ja-JP",
+            src = "ヘンタイッ!!",
+            history = history,
+            maxHistoryPairs = 4
+        )
+        assertFalse("Explicit maxHistoryPairs=4 must drop oldest 5th pair", cappedDyn.contains("古いセリフ0"))
+        assertTrue(cappedDyn.contains("セリフ1"))
 
         // 3. Sampling configs: greedy first pass, stochastic retry pass.
         val greedy = Batch.plamo3Sampling(retry = false)
@@ -1083,5 +1092,224 @@ class PipelineTest {
                 if (sampling.seed == 1337) throw CancellationException("cancelled retry") else ""
             }
         }
+    }
+
+    @Test fun plamo3IntraPageAppendOnlyPrefixStabilityAcrossTenBubbles() {
+        val prevPage = listOf(
+            "前ページ0" to "Прошлая 0",
+            "前ページ1" to "Прошлая 1",
+            "前ページ2" to "Прошлая 2",
+            "前ページ3" to "Прошлая 3"
+        )
+        val tenBubbles = (0 until 10).map { i ->
+            SpeechBubble(i, 0f, i * 0.08f, 0.5f, (i + 1) * 0.08f, -1, "台詞番号$i です")
+        }
+        val expectedRu = (0 until 10).map { i -> "Реплика номер $i!" }
+        val prompts = mutableListOf<String>()
+        var callIdx = 0
+
+        val translated = Batch.translatePlamo3(
+            language = "ja",
+            bubbles = tenBubbles,
+            previousLines = prevPage
+        ) { dynamicPrompt, sampling ->
+            assertEquals("Clean bubbles must stay on greedy first pass", 0.0f, sampling.temp, 1e-4f)
+            assertEquals(1, sampling.topK)
+            prompts.add(dynamicPrompt)
+            expectedRu[callIdx++]
+        }
+
+        assertEquals(expectedRu, translated.map { it.ru })
+        assertEquals(10, prompts.size)
+        // Only the last 2 pairs from previousLines seed a new page (preserving headroom for intra-page append-only growth).
+        assertFalse("Older previousLines beyond takeLast(2) must not seed page", prompts[0].contains("前ページ0"))
+        assertFalse("Older previousLines beyond takeLast(2) must not seed page", prompts[0].contains("前ページ1"))
+        assertTrue(prompts[0].contains("前ページ2"))
+        assertTrue(prompts[0].contains("前ページ3"))
+
+        // CRITICAL KV LCP invariant: prompt for bubble k starts VERBATIM with prompt[k-1] + ru[k-1] across all 10 bubbles!
+        for (k in 1 until 10) {
+            val expectedPrefix = prompts[k - 1] + expectedRu[k - 1]
+            assertTrue(
+                "Bubble $k prompt must extend bubble ${k - 1} prompt verbatim for KV LCP reuse",
+                prompts[k].startsWith(expectedPrefix)
+            )
+        }
+        // Final bubble carries both previous-page seeds AND all 9 preceding intra-page translations.
+        assertTrue(prompts[9].contains("Прошлая 2"))
+        assertTrue(prompts[9].contains("Прошлая 3"))
+        for (k in 0 until 9) {
+            assertTrue("Bubble 9 prompt must retain bubble $k translation", prompts[9].contains(expectedRu[k]))
+        }
+
+        // Adversarial check: stochastic retry on bubble 4 reuses exact prompt[4], and bubble 5 extends prompt[4] + clean retry!
+        val retryPrompts = mutableListOf<Pair<String, Int>>()
+        val retryResult = Batch.translatePlamo3(
+            language = "ja",
+            bubbles = tenBubbles.take(6),
+            previousLines = prevPage.takeLast(2)
+        ) { dynamicPrompt, sampling ->
+            retryPrompts.add(dynamicPrompt to sampling.seed)
+            val tail = "<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>ru<|plamo:msg|>"
+            val idx = tenBubbles.indexOfFirst { dynamicPrompt.endsWith("${it.original}$tail") }
+            if (idx == 4 && sampling.seed == 0) "Утечка 漢字!" else expectedRu[idx]
+        }
+        assertEquals(expectedRu.take(6), retryResult.map { it.ru })
+        assertEquals(7, retryPrompts.size) // 6 bubbles + 1 retry on bubble 4
+        assertEquals("Retry prompt must match greedy prompt verbatim for KV LCP reuse", retryPrompts[4].first, retryPrompts[5].first)
+        assertEquals(1337, retryPrompts[5].second)
+        assertTrue(
+            "Bubble 5 must extend bubble 4 prompt + clean retry output verbatim",
+            retryPrompts[6].first.startsWith(retryPrompts[4].first + expectedRu[4])
+        )
+    }
+
+    @Test fun plamo3ContextBudgetCapTrimsSafelyOnHugePages() {
+        // 1. Pair-count cap (> 12 pairs): 16 bubbles + 2 previousLines -> append-only up to bubble 10 (12 pairs),
+        //    single compaction to last 2 pairs before bubble 11, then append-only again for bubbles 12..15!
+        val sixteenBubbles = (0 until 16).map { i ->
+            SpeechBubble(i, 0f, 0f, 1f, 1f, -1, "短い台詞$i")
+        }
+        val sixteenRu = (0 until 16).map { i -> "Короткая реплика $i" }
+        val prompts16 = mutableListOf<String>()
+        var idx16 = 0
+        Batch.translatePlamo3(
+            language = "ja",
+            bubbles = sixteenBubbles,
+            previousLines = listOf("前A" to "Пред A", "前B" to "Пред B")
+        ) { dynamicPrompt, _ ->
+            prompts16.add(dynamicPrompt)
+            sixteenRu[idx16++]
+        }
+        assertEquals(16, prompts16.size)
+        for (k in 1..10) {
+            assertTrue(
+                "Bubbles 0..10 (up to 12 history pairs) must stay append-only at k=$k",
+                prompts16[k].startsWith(prompts16[k - 1] + sixteenRu[k - 1])
+            )
+        }
+        // Bubble 11 triggered one-shot compaction down to last 2 turns (bubbles 9 & 10).
+        assertFalse("Compacted bubble 11 must drop oldest seed 前A", prompts16[11].contains("前A"))
+        assertTrue("Compacted bubble 11 must retain recent bubble 9", prompts16[11].contains(sixteenRu[9]))
+        assertTrue("Compacted bubble 11 must retain recent bubble 10", prompts16[11].contains(sixteenRu[10]))
+        for (k in 12..15) {
+            assertTrue(
+                "Post-compaction bubbles must resume append-only KV prefix stability at k=$k",
+                prompts16[k].startsWith(prompts16[k - 1] + sixteenRu[k - 1])
+            )
+        }
+        for ((i, p) in prompts16.withIndex()) {
+            val turnCount = Regex("<\\|plamo:tag\\|>input").findAll(p).count() - 1 // exclude current bubble input
+            assertTrue("Bubble $i history turns ($turnCount) must stay <= ${Batch.PLAMO3_MAX_HISTORY_PAIRS}", turnCount <= Batch.PLAMO3_MAX_HISTORY_PAIRS)
+        }
+
+        // 2. Char-budget cap (> PLAMO3_MAX_HISTORY_CHARS): 12 long monologue bubbles must never overflow n_ctx=2048.
+        val longBubbles = (0 until 12).map { i ->
+            SpeechBubble(
+                i, 0f, 0f, 1f, 1f, -1,
+                "長い独白$i：昨夜から降り続いた雨は明け方になっても止まず、古い商店街の石畳を静かに濡らしていた。約束の時間まであと数分しかないのに、彼はまだ角の喫茶店の前で立ち尽くしている。"
+            )
+        }
+        val longPrompts = mutableListOf<String>()
+        var longIdx = 0
+        Batch.translatePlamo3(language = "ja", bubbles = longBubbles) { dynamicPrompt, _ ->
+            longPrompts.add(dynamicPrompt)
+            "Длинный монолог ${longIdx++}: ночной ливень так и не утих к рассвету, тихо умывая старую брусчатку торговой улицы, пока герой ждал у кофейни."
+        }
+        assertEquals(12, longPrompts.size)
+        var sawCharCompaction = false
+        for ((i, p) in longPrompts.withIndex()) {
+            // History prefix + single current bubble turn must always remain well under n_ctx=2048 tokens.
+            val currentTurnStart = p.lastIndexOf("<|plamo:tag|>input<|plamo:key|>lang<|plamo:val|>ja<|plamo:msg|>")
+            assertTrue(
+                "Bubble $i history chars ($currentTurnStart) must stay <= ${Batch.PLAMO3_MAX_HISTORY_CHARS}",
+                currentTurnStart <= Batch.PLAMO3_MAX_HISTORY_CHARS
+            )
+            if (i > 0 && p.length < longPrompts[i - 1].length) sawCharCompaction = true
+        }
+        assertTrue("Char-budget compaction must actually trigger across 12 long monologue bubbles", sawCharCompaction)
+
+        // 3. Direct buildPlamo3Dynamic with oversized 20-pair history and 500-char current src stays safely bounded.
+        val hugeHistory = (0 until 20).map { i ->
+            ("過去の台詞$i" + "あ".repeat(120)) to ("Прошлая реплика $i " + "б".repeat(120))
+        }
+        val hugeCurrent = "現在の超長文" + "漢".repeat(500)
+        val directPrompt = Batch.buildPlamo3Dynamic("ja", hugeCurrent, hugeHistory)
+        val directHistoryLen = directPrompt.lastIndexOf("<|plamo:tag|>input<|plamo:key|>lang<|plamo:val|>ja<|plamo:msg|>")
+        val expectedMaxWithHeadroom = Batch.PLAMO3_MAX_HISTORY_CHARS - (hugeCurrent.length - Batch.PLAMO3_HISTORY_ITEM_MAX_CHARS)
+        assertTrue(
+            "Direct buildPlamo3Dynamic must bound history ($directHistoryLen <= $expectedMaxWithHeadroom) when current bubble is oversized",
+            directHistoryLen in 1..expectedMaxWithHeadroom
+        )
+        assertTrue("Direct buildPlamo3Dynamic must still include the current bubble", directPrompt.contains(hugeCurrent))
+    }
+
+    @Test fun gpuPacingPolicyAndLlamaTokenDelayResolution() {
+        // 1. Foreground visible page on GPU: 0ms when cool, scaling cleanly under thermal pressure.
+        for (gpuBackend in listOf(BackendKind.LLAMA_VULKAN, BackendKind.LLAMA_OPENCL)) {
+            val fgCool = computeGpuPacing(gpuBackend, PowerMode.FOREGROUND, isPrefetch = false, PowerManager.THERMAL_STATUS_NONE)
+            assertEquals(GpuPacingPlan.ZERO, fgCool)
+
+            val fgLight = computeGpuPacing(gpuBackend, PowerMode.FOREGROUND, isPrefetch = false, PowerManager.THERMAL_STATUS_LIGHT)
+            assertEquals(GpuPacingPlan(tokenDelayMs = 2, interBubblePauseMs = 35L, interPageCooldownMs = 0L), fgLight)
+
+            val fgMod = computeGpuPacing(gpuBackend, PowerMode.FOREGROUND, isPrefetch = false, PowerManager.THERMAL_STATUS_MODERATE)
+            assertEquals(GpuPacingPlan(tokenDelayMs = 5, interBubblePauseMs = 100L, interPageCooldownMs = 0L), fgMod)
+
+            val fgSev = computeGpuPacing(gpuBackend, PowerMode.FOREGROUND, isPrefetch = false, PowerManager.THERMAL_STATUS_SEVERE)
+            val fgCrit = computeGpuPacing(gpuBackend, PowerMode.FOREGROUND, isPrefetch = false, PowerManager.THERMAL_STATUS_CRITICAL)
+            assertEquals(GpuPacingPlan(tokenDelayMs = 10, interBubblePauseMs = 250L, interPageCooldownMs = 0L), fgSev)
+            assertEquals(fgSev, fgCrit)
+        }
+
+        // 2. Foreground lookahead prefetch on GPU: gentle pacing even when cool + monotonic thermal scaling.
+        val pfCool = computeGpuPacing(BackendKind.LLAMA_VULKAN, PowerMode.FOREGROUND, isPrefetch = true, PowerManager.THERMAL_STATUS_NONE)
+        val pfLight = computeGpuPacing(BackendKind.LLAMA_VULKAN, PowerMode.FOREGROUND, isPrefetch = true, PowerManager.THERMAL_STATUS_LIGHT)
+        val pfMod = computeGpuPacing(BackendKind.LLAMA_VULKAN, PowerMode.FOREGROUND, isPrefetch = true, PowerManager.THERMAL_STATUS_MODERATE)
+        val pfSev = computeGpuPacing(BackendKind.LLAMA_VULKAN, PowerMode.FOREGROUND, isPrefetch = true, PowerManager.THERMAL_STATUS_SEVERE)
+        assertEquals(GpuPacingPlan(tokenDelayMs = 3, interBubblePauseMs = 60L, interPageCooldownMs = 300L), pfCool)
+        assertTrue(pfCool.tokenDelayMs < pfLight.tokenDelayMs && pfLight.tokenDelayMs < pfMod.tokenDelayMs && pfMod.tokenDelayMs < pfSev.tokenDelayMs)
+        assertTrue(pfCool.interBubblePauseMs < pfLight.interBubblePauseMs && pfLight.interBubblePauseMs < pfMod.interBubblePauseMs && pfMod.interBubblePauseMs < pfSev.interBubblePauseMs)
+        assertTrue(pfCool.interPageCooldownMs < pfLight.interPageCooldownMs && pfLight.interPageCooldownMs < pfMod.interPageCooldownMs && pfMod.interPageCooldownMs < pfSev.interPageCooldownMs)
+
+        // Foreground promotion (isPrefetch true -> false) drops delay back to foreground speed immediately.
+        val promoted = computeGpuPacing(BackendKind.LLAMA_VULKAN, PowerMode.FOREGROUND, isPrefetch = false, PowerManager.THERMAL_STATUS_NONE)
+        assertEquals(0, promoted.tokenDelayMs)
+        assertEquals(0L, promoted.interBubblePauseMs)
+        assertEquals(0L, promoted.interPageCooldownMs)
+
+        // 3. BACKGROUND_ECO on GPU: eco delay when cool (~8ms) scaling up to 20ms on severe thermal + inter-bubble pause.
+        val ecoCool = computeGpuPacing(BackendKind.LLAMA_VULKAN, PowerMode.BACKGROUND_ECO, isPrefetch = false, PowerManager.THERMAL_STATUS_NONE)
+        val ecoLight = computeGpuPacing(BackendKind.LLAMA_VULKAN, PowerMode.BACKGROUND_ECO, isPrefetch = true, PowerManager.THERMAL_STATUS_LIGHT)
+        val ecoMod = computeGpuPacing(BackendKind.LLAMA_VULKAN, PowerMode.BACKGROUND_ECO, isPrefetch = true, PowerManager.THERMAL_STATUS_MODERATE)
+        val ecoSev = computeGpuPacing(BackendKind.LLAMA_VULKAN, PowerMode.BACKGROUND_ECO, isPrefetch = true, PowerManager.THERMAL_STATUS_SEVERE)
+        assertEquals(8, ecoCool.tokenDelayMs)
+        assertTrue(ecoCool.interBubblePauseMs > 0L)
+        assertEquals(0L, ecoCool.interPageCooldownMs) // inter-page cooldown in eco is owned by paceForBackgroundEco()
+        assertTrue(ecoCool.tokenDelayMs < ecoLight.tokenDelayMs && ecoLight.tokenDelayMs < ecoMod.tokenDelayMs && ecoMod.tokenDelayMs < ecoSev.tokenDelayMs)
+        assertEquals(20, ecoSev.tokenDelayMs)
+
+        // 4. Non-llama-GPU backends ALWAYS get zero GPU pacing (reset/no-op).
+        for (nonGpu in listOf(BackendKind.LLAMA_CPU, BackendKind.LITERT_GPU, BackendKind.LITERT_CPU, BackendKind.LITERT_NPU)) {
+            assertEquals(
+                GpuPacingPlan.ZERO,
+                computeGpuPacing(nonGpu, PowerMode.BACKGROUND_ECO, isPrefetch = true, PowerManager.THERMAL_STATUS_CRITICAL)
+            )
+            assertEquals(
+                GpuPacingPlan.ZERO,
+                computeGpuPacing(nonGpu, PowerMode.FOREGROUND, isPrefetch = true, PowerManager.THERMAL_STATUS_SEVERE)
+            )
+        }
+
+        // 5. LlamaEngine token-delay resolution: default eco fallback when unoverridden, explicit clamp, 0 on CPU.
+        assertEquals(0, LlamaEngine.resolveLlamaGpuTokenDelayMs(BackendKind.LLAMA_VULKAN, PowerMode.FOREGROUND, explicitDelayMs = null))
+        assertEquals(8, LlamaEngine.resolveLlamaGpuTokenDelayMs(BackendKind.LLAMA_VULKAN, PowerMode.BACKGROUND_ECO, explicitDelayMs = null))
+        assertEquals(8, LlamaEngine.resolveLlamaGpuTokenDelayMs(BackendKind.LLAMA_OPENCL, PowerMode.BACKGROUND_ECO, explicitDelayMs = null))
+        assertEquals(0, LlamaEngine.resolveLlamaGpuTokenDelayMs(BackendKind.LLAMA_CPU, PowerMode.BACKGROUND_ECO, explicitDelayMs = null))
+        assertEquals(3, LlamaEngine.resolveLlamaGpuTokenDelayMs(BackendKind.LLAMA_VULKAN, PowerMode.FOREGROUND, explicitDelayMs = 3))
+        assertEquals(0, LlamaEngine.resolveLlamaGpuTokenDelayMs(BackendKind.LLAMA_VULKAN, PowerMode.BACKGROUND_ECO, explicitDelayMs = 0))
+        assertEquals(0, LlamaEngine.resolveLlamaGpuTokenDelayMs(BackendKind.LLAMA_VULKAN, PowerMode.FOREGROUND, explicitDelayMs = -10))
+        assertEquals(200, LlamaEngine.resolveLlamaGpuTokenDelayMs(BackendKind.LLAMA_VULKAN, PowerMode.FOREGROUND, explicitDelayMs = 500))
+        assertEquals(0, LlamaEngine.resolveLlamaGpuTokenDelayMs(BackendKind.LLAMA_CPU, PowerMode.FOREGROUND, explicitDelayMs = 15))
     }
 }

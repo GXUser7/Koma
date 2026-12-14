@@ -68,7 +68,11 @@ enum class BackendKind {
     LLAMA_VULKAN,
     LITERT_NPU,
     LITERT_GPU,
-    LITERT_CPU
+    LITERT_CPU;
+
+    /** True for llama.cpp GPU offload backends that support native per-token delay pacing. */
+    val isLlamaGpu: Boolean
+        get() = this == LLAMA_VULKAN || this == LLAMA_OPENCL
 }
 
 data class SamplingConfig(
@@ -131,6 +135,9 @@ interface LlmEngine : AutoCloseable {
 
     /** Dynamically adjust execution threads / OS thread priority for foreground vs background eco mode. */
     fun setPowerMode(mode: PowerMode) {}
+
+    /** Dynamically adjust per-token GPU pacing delay in ms (0 = full speed; no-op when unsupported). */
+    fun setGpuTokenDelayMs(delayMs: Int) {}
 
     override fun close() = unload()
 }
@@ -299,6 +306,7 @@ internal object LlamaNative {
 
     external fun nativeCancel(handle: Long)
     external fun nativeSetThreads(handle: Long, nThreads: Int, nThreadsBatch: Int)
+    external fun nativeSetTokenDelayMs(handle: Long, delayMs: Int)
     external fun nativeClose(handle: Long)
     external fun nativeActiveBackend(handle: Long): Int
     external fun nativeHasOpenCl(): Boolean
@@ -319,6 +327,7 @@ class LlamaEngine(
     @Volatile private var currentAllowRepack: Boolean = repackOverride ?: false
     @Volatile private var backendKind: BackendKind = BackendKind.LLAMA_CPU
     @Volatile private var powerMode: PowerMode = PowerMode.FOREGROUND
+    @Volatile private var explicitGpuTokenDelayMs: Int? = null
     private var cachedPrefix: String? = null
 
     private fun computeThreadCounts(mode: PowerMode): Pair<Int, Int> {
@@ -331,12 +340,26 @@ class LlamaEngine(
         }
     }
 
+    override fun setGpuTokenDelayMs(delayMs: Int) {
+        val clamped = delayMs.coerceIn(0, MAX_GPU_TOKEN_DELAY_MS)
+        explicitGpuTokenDelayMs = clamped
+        val h = handle
+        if (h != 0L) {
+            val target = resolveLlamaGpuTokenDelayMs(backendKind, powerMode, clamped)
+            runCatching { LlamaNative.nativeSetTokenDelayMs(h, target) }
+        }
+    }
+
     override fun setPowerMode(mode: PowerMode) {
         powerMode = mode
         val h = handle
         if (h != 0L) {
             val (t, tb) = computeThreadCounts(mode)
             runCatching { LlamaNative.nativeSetThreads(h, t, tb) }
+            if (explicitGpuTokenDelayMs == null) {
+                val target = resolveLlamaGpuTokenDelayMs(backendKind, mode, null)
+                runCatching { LlamaNative.nativeSetTokenDelayMs(h, target) }
+            }
         }
     }
 
@@ -411,6 +434,12 @@ class LlamaEngine(
                 ActiveNativeEngineGuard.release(this)
                 error("Failed to open GGUF model: $modelPath")
             }
+            val detectedBackend = when (LlamaNative.nativeActiveBackend(h)) {
+                2 -> BackendKind.LLAMA_VULKAN
+                1 -> BackendKind.LLAMA_OPENCL
+                else -> BackendKind.LLAMA_CPU
+            }
+            backendKind = detectedBackend
             handle = h
             currentPath = modelPath
             currentCtx = nCtx
@@ -421,10 +450,9 @@ class LlamaEngine(
                 val (t, tb) = computeThreadCounts(powerMode)
                 runCatching { LlamaNative.nativeSetThreads(h, t, tb) }
             }
-            backendKind = when (LlamaNative.nativeActiveBackend(h)) {
-                2 -> BackendKind.LLAMA_VULKAN
-                1 -> BackendKind.LLAMA_OPENCL
-                else -> BackendKind.LLAMA_CPU
+            val initialDelayMs = resolveLlamaGpuTokenDelayMs(detectedBackend, powerMode, explicitGpuTokenDelayMs)
+            if (initialDelayMs > 0 || explicitGpuTokenDelayMs != null) {
+                runCatching { LlamaNative.nativeSetTokenDelayMs(h, initialDelayMs) }
             }
             val modelMb = File(modelPath).length() / (1024L * 1024L)
             val totalRamMb = LlmEngineFactory.detectTotalRamBytes(appContext) / (1024L * 1024L)
@@ -565,6 +593,22 @@ class LlamaEngine(
 
     companion object {
         private const val TAG = "KomaLlm"
+        internal const val DEFAULT_BACKGROUND_ECO_GPU_TOKEN_DELAY_MS = 8
+        internal const val MAX_GPU_TOKEN_DELAY_MS = 200
+
+        /** Pure resolution of effective native GPU token delay (always 0 on non-GPU backends). */
+        internal fun resolveLlamaGpuTokenDelayMs(
+            backend: BackendKind,
+            powerMode: PowerMode,
+            explicitDelayMs: Int?
+        ): Int {
+            if (!backend.isLlamaGpu) return 0
+            return when {
+                explicitDelayMs != null -> explicitDelayMs.coerceIn(0, MAX_GPU_TOKEN_DELAY_MS)
+                powerMode == PowerMode.BACKGROUND_ECO -> DEFAULT_BACKGROUND_ECO_GPU_TOKEN_DELAY_MS
+                else -> 0
+            }
+        }
     }
 }
 

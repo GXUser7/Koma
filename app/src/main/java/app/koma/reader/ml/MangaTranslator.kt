@@ -43,6 +43,55 @@ import kotlin.math.abs
 data class BurstPage(val index: Int, val file: File)
 
 /**
+ * Pure thermal- and priority-aware GPU pacing plan for native llama.cpp GPU inference (Vulkan / OpenCL).
+ * - [tokenDelayMs]: per-token sleep inside native decode loop (0 ms = full speed).
+ * - [interBubblePauseMs]: breather between consecutive PLaMo-3 bubbles on the same page.
+ * - [interPageCooldownMs]: breather after finishing a foreground lookahead prefetch page.
+ */
+internal data class GpuPacingPlan(
+    val tokenDelayMs: Int,
+    val interBubblePauseMs: Long,
+    val interPageCooldownMs: Long
+) {
+    companion object {
+        val ZERO = GpuPacingPlan(tokenDelayMs = 0, interBubblePauseMs = 0L, interPageCooldownMs = 0L)
+    }
+}
+
+/**
+ * Pure policy computing thermal- and priority-aware GPU pacing.
+ * Always returns [GpuPacingPlan.ZERO] for non-llama-GPU backends (CPU / LiteRT).
+ */
+internal fun computeGpuPacing(
+    backend: BackendKind,
+    powerMode: PowerMode,
+    isPrefetch: Boolean,
+    thermalStatus: Int
+): GpuPacingPlan {
+    if (!backend.isLlamaGpu) return GpuPacingPlan.ZERO
+    return when {
+        powerMode == PowerMode.BACKGROUND_ECO -> when {
+            thermalStatus <= PowerManager.THERMAL_STATUS_NONE -> GpuPacingPlan(8, 120L, 0L)
+            thermalStatus == PowerManager.THERMAL_STATUS_LIGHT -> GpuPacingPlan(12, 180L, 0L)
+            thermalStatus == PowerManager.THERMAL_STATUS_MODERATE -> GpuPacingPlan(16, 280L, 0L)
+            else -> GpuPacingPlan(20, 400L, 0L)
+        }
+        isPrefetch -> when {
+            thermalStatus <= PowerManager.THERMAL_STATUS_NONE -> GpuPacingPlan(3, 60L, 300L)
+            thermalStatus == PowerManager.THERMAL_STATUS_LIGHT -> GpuPacingPlan(5, 100L, 450L)
+            thermalStatus == PowerManager.THERMAL_STATUS_MODERATE -> GpuPacingPlan(8, 180L, 700L)
+            else -> GpuPacingPlan(14, 320L, 1_200L)
+        }
+        else -> when {
+            thermalStatus <= PowerManager.THERMAL_STATUS_NONE -> GpuPacingPlan.ZERO
+            thermalStatus == PowerManager.THERMAL_STATUS_LIGHT -> GpuPacingPlan(2, 35L, 0L)
+            thermalStatus == PowerManager.THERMAL_STATUS_MODERATE -> GpuPacingPlan(5, 100L, 0L)
+            else -> GpuPacingPlan(10, 250L, 0L)
+        }
+    }
+}
+
+/**
  * Pure, testable guard coordinating background chapter workers against Android ON_STOP /
  * onTrimMemory(TRIM_MEMORY_UI_HIDDEN) lifecycle callbacks so background chapter translation
  * is NEVER cancelled/unloaded mid-flight when the user switches apps or locks the screen,
@@ -479,6 +528,7 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
     @Volatile private var powerMode: PowerMode = PowerMode.FOREGROUND
     @Volatile private var inFlightPageIndex: Int = -1
     @Volatile private var inFlightStatus: TranslationStatus? = null
+    @Volatile private var activeLlmIsPrefetch: Boolean = false
     private val memoryPressureAborted = AtomicBoolean(false)
 
     private fun detectInitiallyInBackground(): Boolean = runCatching {
@@ -576,6 +626,10 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
         if (inFlightPageIndex == pageIndex && snap != null) {
             _status.value = snap
         }
+        if (readerEngineActive || inFlightPageIndex == pageIndex) {
+            activeLlmIsPrefetch = false
+            applyGpuPacing(warmEngine, isPrefetch = false)
+        }
     }
 
     private fun reportReaderStage(
@@ -624,11 +678,15 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
         return true
     }
 
-    /** Dynamically adjust native LLM / ONNX thread counts & OS thread priority for foreground vs background eco mode. */
+    /** Dynamically adjust native LLM / ONNX thread counts, GPU pacing & OS thread priority for foreground vs background eco mode. */
     fun setPowerMode(mode: PowerMode) {
         powerMode = mode
         Onnx.backgroundEco = (mode == PowerMode.BACKGROUND_ECO)
-        warmEngine?.setPowerMode(mode)
+        val engine = warmEngine
+        engine?.setPowerMode(mode)
+        if (engine != null) {
+            applyGpuPacing(engine, isPrefetch = activeLlmIsPrefetch)
+        }
     }
 
     private fun cancelIdleUnload() {
@@ -650,10 +708,69 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
         }
     }
 
+    private fun currentThermalStatus(): Int {
+        if (Build.VERSION.SDK_INT < 29) return PowerManager.THERMAL_STATUS_NONE
+        val pm = runCatching { app.getSystemService(PowerManager::class.java) }.getOrNull()
+            ?: return PowerManager.THERMAL_STATUS_NONE
+        return runCatching { pm.currentThermalStatus }.getOrDefault(PowerManager.THERMAL_STATUS_NONE)
+    }
+
+    private fun applyGpuPacing(engine: LlmEngine?, isPrefetch: Boolean): GpuPacingPlan {
+        if (engine == null) return GpuPacingPlan.ZERO
+        val plan = computeGpuPacing(
+            backend = engine.activeBackend,
+            powerMode = powerMode,
+            isPrefetch = isPrefetch,
+            thermalStatus = currentThermalStatus()
+        )
+        engine.setGpuTokenDelayMs(plan.tokenDelayMs)
+        return plan
+    }
+
+    private fun pauseBetweenBubblesInterruptibly(
+        pauseMs: Long,
+        startedAsPrefetch: Boolean,
+        isPrefetchNow: () -> Boolean
+    ) {
+        var remaining = pauseMs
+        while (remaining > 0L) {
+            if (Thread.currentThread().isInterrupted) {
+                throw CancellationException("Translation cancelled")
+            }
+            if (startedAsPrefetch && !isPrefetchNow() && powerMode == PowerMode.FOREGROUND) {
+                break
+            }
+            val step = minOf(remaining, 20L)
+            try {
+                Thread.sleep(step)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw CancellationException("Translation cancelled")
+            }
+            remaining -= step
+        }
+    }
+
+    private suspend fun paceForPrefetchIfNeeded(isPrefetchNow: () -> Boolean) {
+        if (powerMode != PowerMode.FOREGROUND || !isPrefetchNow()) return
+        val backend = warmEngine?.activeBackend ?: return
+        val cooldownMs = computeGpuPacing(
+            backend = backend,
+            powerMode = powerMode,
+            isPrefetch = true,
+            thermalStatus = currentThermalStatus()
+        ).interPageCooldownMs
+        var remaining = cooldownMs
+        while (remaining > 0L) {
+            if (!isPrefetchNow() || powerMode != PowerMode.FOREGROUND) break
+            val step = minOf(remaining, 50L)
+            delay(step)
+            remaining -= step
+        }
+    }
+
     private fun computeEcoCooldownMs(): Long {
-        if (Build.VERSION.SDK_INT < 29) return 350L
-        val pm = runCatching { app.getSystemService(PowerManager::class.java) }.getOrNull() ?: return 350L
-        return when (runCatching { pm.currentThermalStatus }.getOrDefault(PowerManager.THERMAL_STATUS_NONE)) {
+        return when (currentThermalStatus()) {
             PowerManager.THERMAL_STATUS_NONE -> 350L
             PowerManager.THERMAL_STATUS_LIGHT -> 600L
             PowerManager.THERMAL_STATUS_MODERATE -> 1_500L
@@ -1115,11 +1232,13 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
                             prefetchingPage = if (isPrefetch) item.index else null
                         )
                     }
+                    var ranLlm = false
                     val result = Stages.translateCached(
                         language = lang,
                         profile = resolvedProfile,
                         loadCached = { loadCached(item.index) },
                         translate = { page ->
+                            ranLlm = true
                             val ctx = contextForPage(item.index)
                             translateWithLlmLocked(page, resolvedProfile, ctx, item.index, isPrefetch, autoDownload)
                         },
@@ -1130,6 +1249,9 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
                             _status.value = TranslationStatus.Done(result.bubbles.size, fromCache = false, pageIndex = item.index)
                         }
                         onPageDone?.invoke(item.index, result)
+                        if (isPrefetch && ranLlm) {
+                            paceForPrefetchIfNeeded { true }
+                        }
                     }
                 }
             }
@@ -1187,6 +1309,7 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
         }
         cancelIdleUnload()
         var pageStartedAtMs = 0L
+        var ranLlm = false
         val runBody: suspend () -> TranslatedPage = {
             Stages.process(
                 cached = null,
@@ -1224,6 +1347,7 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
                 },
                 translate = { page ->
                     if (pageStartedAtMs == 0L) pageStartedAtMs = System.currentTimeMillis()
+                    ranLlm = (resolvedProfile != "fast")
                     readerEngineActive = true
                     try {
                         translateBubblesLocked(
@@ -1252,6 +1376,9 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
                 _status.value = TranslationStatus.Done(result.bubbles.size, fromCache = false, pageIndex = pageIndex)
             }
             paceForBackgroundEco()
+            if (ranLlm) {
+                paceForPrefetchIfNeeded(isPrefetchNow)
+            }
             result
         } catch (e: CancellationException) {
             if (memoryPressureAborted.compareAndSet(true, false)) {
@@ -1384,11 +1511,13 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
             for ((pos, idx) in pageIndices.withIndex()) {
                 if (memoryPressureAborted.compareAndSet(true, false)) throw MemoryPressureException()
                 Stages.yieldToForegroundIfWaiting()
+                var ranLlm = false
                 val result = Stages.translateCached(
                     language = lang,
                     profile = resolvedProfile,
                     loadCached = { loadCached(idx) },
                     translate = { page ->
+                        ranLlm = true
                         val ctx = contextForPage(idx)
                         translateWithLlmLocked(
                             page = page,
@@ -1403,7 +1532,10 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
                 )
                 if (result != null) {
                     onPageDone(idx, result)
-                    if (pos < pageIndices.lastIndex) paceForBackgroundEco()
+                    if (pos < pageIndices.lastIndex) {
+                        paceForBackgroundEco()
+                        if (ranLlm) paceForPrefetchIfNeeded { true }
+                    }
                 }
             }
         }
@@ -1537,6 +1669,9 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
             }
             try {
                 runInterruptible {
+                    val initialPrefetch = isPrefetchNow()
+                    activeLlmIsPrefetch = initialPrefetch
+                    applyGpuPacing(engine, isPrefetch = initialPrefetch)
                     if (spec.family == ModelFamily.PLAMO3) {
                         engine.preparePrefix(Batch.PLAMO3_PREFIX, onProgress = progressListener)
                         var totalPrefillMs = 0L
@@ -1577,6 +1712,19 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
                             previousLines = context.previousLines,
                             onBubbleStart = { idx, total ->
                                 currentBubbleIdx = idx
+                                val startedAsPrefetch = isPrefetchNow()
+                                activeLlmIsPrefetch = startedAsPrefetch
+                                val pacing = applyGpuPacing(engine, isPrefetch = startedAsPrefetch)
+                                if (idx > 0 && pacing.interBubblePauseMs > 0L) {
+                                    pauseBetweenBubblesInterruptibly(
+                                        pauseMs = pacing.interBubblePauseMs,
+                                        startedAsPrefetch = startedAsPrefetch,
+                                        isPrefetchNow = isPrefetchNow
+                                    )
+                                    val afterPrefetch = isPrefetchNow()
+                                    activeLlmIsPrefetch = afterPrefetch
+                                    applyGpuPacing(engine, isPrefetch = afterPrefetch)
+                                }
                                 if (pageIndex >= 0) {
                                     val pos = "${idx + 1}/$total"
                                     reportReaderStage(
@@ -1596,6 +1744,9 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
                                 }
                             }
                         ) { dynamicPrompt, sampling ->
+                            val genPrefetch = isPrefetchNow()
+                            activeLlmIsPrefetch = genPrefetch
+                            applyGpuPacing(engine, isPrefetch = genPrefetch)
                             val result = engine.generate(
                                 dynamicPrompt = dynamicPrompt,
                                 grammar = null,
@@ -1636,6 +1787,9 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
                             if (!isRetry) {
                                 engine.preparePrefix(plan.prefix, onProgress = progressListener)
                             }
+                            val genPrefetch = isPrefetchNow()
+                            activeLlmIsPrefetch = genPrefetch
+                            applyGpuPacing(engine, isPrefetch = genPrefetch)
                             val result = engine.generate(
                                 dynamicPrompt = plan.dynamic,
                                 grammar = if (spec.isLiteRt) null else plan.grammar,
@@ -1659,6 +1813,10 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
                 }
                 throw e
             } finally {
+                activeLlmIsPrefetch = false
+                if (powerMode == PowerMode.FOREGROUND) {
+                    engine.setGpuTokenDelayMs(0)
+                }
                 watcher.cancel()
             }
         }
