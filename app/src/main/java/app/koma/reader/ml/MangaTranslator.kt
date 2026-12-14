@@ -652,7 +652,7 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
         }
     }
 
-    /** True when the warm LLM and transient ONNX OCR (~250–400 MB peak, arena disabled) can safely coexist in RAM. */
+    /** True when the warm LLM and transient ONNX OCR (~250–350 MB peak, pure CPU EP freed on close) can safely coexist in RAM. */
     fun canCoexistOcrAndLlm(): Boolean {
         val am = app.getSystemService(ActivityManager::class.java) ?: return false
         val info = ActivityManager.MemoryInfo()
@@ -837,6 +837,9 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
         val isModerateOrHigher = level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE
         warmEngine?.let { engine ->
             lifecycleScope.launch { runCatching { engine.trimTransientMemory() } }
+        }
+        if (isComplete) {
+            lifecycleScope.launch { runCatching { OcrPage.closeCachedRecognizers() } }
         }
         if (lifecycleGuard.hasActiveWorker) {
             if (isComplete) {

@@ -16,8 +16,14 @@ import app.koma.reader.core.SourceDescriptor
 import app.koma.reader.core.canonicalGenreOrNull
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -381,9 +387,20 @@ internal class KotatsuSource(val parser: MangaParser, private val metadata: ReMa
             uploadDate = chapter.publishedAt, branch = extras.string("branch"), source = parser.source
         )
         val referer = "https://${parser.domain}/"
-        parser.getPages(ch).map {
-            Page(parser.getPageUrl(it), mapOf("Referer" to referer), descriptor.id)
-        }.ifEmpty { throw IOException("Глава недоступна в ${descriptor.name}") }
+        val rawPages = parser.getPages(ch)
+        if (rawPages.isEmpty()) throw IOException("Глава недоступна в ${descriptor.name}")
+        val headers = mapOf("Referer" to referer)
+        val gate = Semaphore(4)
+        coroutineScope {
+            rawPages.map { raw ->
+                async {
+                    gate.withPermit {
+                        ensureActive()
+                        Page(parser.getPageUrl(raw), headers, descriptor.id)
+                    }
+                }
+            }.awaitAll()
+        }
     }
 
     private fun ParserManga.toManga(): Manga = Manga(

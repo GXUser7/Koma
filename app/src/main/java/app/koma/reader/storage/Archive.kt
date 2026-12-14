@@ -1,10 +1,21 @@
 package app.koma.reader.storage
 
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.CRC32
 import java.util.zip.CheckedInputStream
 import java.util.zip.ZipEntry
@@ -12,6 +23,7 @@ import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
 
 private const val MAX_PAGE_BYTES = 128L * 1024 * 1024
+private const val IN_MEMORY_PAGE_LIMIT = 8 * 1024 * 1024
 private val images = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "avif", "heif", "heic")
 
 internal fun isImage(name: String): Boolean =
@@ -83,45 +95,114 @@ internal object Cbz {
         }
     }
 
-    // В каждый момент во временном файле лежит максимум одна страница.
-    suspend fun write(target: File, count: Int, fetch: suspend (index: Int, file: File) -> Unit) {
+    // Bounded-window parallel download: at most [concurrency] .part files exist on disk at once,
+    // streamed into the STORED CBZ strictly in page order 0 .. count - 1.
+    suspend fun write(
+        target: File,
+        count: Int,
+        concurrency: Int = 4,
+        fetch: suspend (index: Int, file: File) -> Unit
+    ) = withContext(Dispatchers.IO) {
         require(count > 0) { "В главе нет страниц" }
+        require(concurrency > 0) { "Некорректный параллелизм" }
         val folder = requireNotNull(target.parentFile)
         folder.mkdirs()
         val archive = File.createTempFile("cbz", ".part", folder)
-        val page = File.createTempFile("img", ".part", folder)
+        val window = minOf(concurrency, count)
+        val trackedParts = ConcurrentHashMap.newKeySet<File>()
         try {
             ZipOutputStream(archive.outputStream().buffered(64 * 1024)).use { zip ->
-                repeat(count) { index ->
-                    page.delete()
-                    fetch(index, page)
-                    val extension = imageExtension(page)
-                    val crc = CRC32()
-                    val size = CheckedInputStream(page.inputStream(), crc).use { input ->
-                        val buffer = ByteArray(64 * 1024)
-                        while (input.read(buffer) != -1) Unit
-                        crc.value to page.length()
+                coroutineScope {
+                    val permits = Semaphore(window)
+                    val channel = Channel<Deferred<File>>(window)
+                    launch {
+                        for (index in 0 until count) {
+                            permits.acquire()
+                            currentCoroutineContext().ensureActive()
+                            val slot = async {
+                                currentCoroutineContext().ensureActive()
+                                val part = File.createTempFile("img", ".part", folder)
+                                trackedParts.add(part)
+                                try {
+                                    fetch(index, part)
+                                    currentCoroutineContext().ensureActive()
+                                    part
+                                } catch (t: Throwable) {
+                                    part.delete()
+                                    trackedParts.remove(part)
+                                    throw t
+                                }
+                            }
+                            channel.send(slot)
+                        }
+                        channel.close()
                     }
-                    zip.putNextEntry(ZipEntry((index + 1).toString().padStart(6, '0') + "." + extension).apply {
-                        method = ZipEntry.STORED
-                        this.crc = size.first
-                        this.size = size.second
-                        compressedSize = size.second
-                    })
-                    page.inputStream().use { it.copyPageTo(zip) }
-                    zip.closeEntry()
+
+                    for (index in 0 until count) {
+                        val slot = channel.receive()
+                        val page = slot.await()
+                        try {
+                            writeZipEntry(zip, index, page)
+                        } finally {
+                            page.delete()
+                            trackedParts.remove(page)
+                        }
+                        permits.release()
+                    }
                 }
             }
             archive.commitTo(target)
         } finally {
-            page.delete()
+            trackedParts.forEach { it.delete() }
+            trackedParts.clear()
             archive.delete()
         }
     }
 
-    fun imageExtension(page: File): String {
-        require(page.length() in 1..MAX_PAGE_BYTES) { "Некорректный размер изображения" }
-        val header = page.inputStream().use { it.readNBytesCompat(16) }.toString(Charsets.ISO_8859_1)
+    private fun writeZipEntry(zip: ZipOutputStream, index: Int, page: File) {
+        val fileLength = page.length()
+        require(fileLength in 1..MAX_PAGE_BYTES) { "Некорректный размер изображения" }
+        if (fileLength <= IN_MEMORY_PAGE_LIMIT) {
+            val bytes = page.readBytes()
+            require(bytes.size.toLong() == fileLength && bytes.isNotEmpty()) { "Некорректный размер изображения" }
+            val extension = imageExtension(bytes)
+            val crc = CRC32().apply { update(bytes) }.value
+            zip.putNextEntry(ZipEntry((index + 1).toString().padStart(6, '0') + "." + extension).apply {
+                method = ZipEntry.STORED
+                this.crc = crc
+                this.size = bytes.size.toLong()
+                compressedSize = bytes.size.toLong()
+            })
+            zip.write(bytes)
+            zip.closeEntry()
+        } else {
+            val extension = imageExtension(page)
+            val crc = CRC32()
+            val countedSize = CheckedInputStream(page.inputStream(), crc).use { input ->
+                val buffer = ByteArray(64 * 1024)
+                var total = 0L
+                while (true) {
+                    val n = input.read(buffer)
+                    if (n == -1) break
+                    total += n
+                    require(total <= MAX_PAGE_BYTES) { "Страница больше 128 МБ" }
+                }
+                require(total > 0) { "Пустая страница" }
+                total
+            }
+            zip.putNextEntry(ZipEntry((index + 1).toString().padStart(6, '0') + "." + extension).apply {
+                method = ZipEntry.STORED
+                this.crc = crc.value
+                this.size = countedSize
+                compressedSize = countedSize
+            })
+            page.inputStream().use { it.copyPageTo(zip) }
+            zip.closeEntry()
+        }
+    }
+
+    internal fun imageExtension(bytes: ByteArray): String {
+        val header = String(bytes, 0, minOf(bytes.size, 16), Charsets.ISO_8859_1)
         return when {
             header.startsWith("\u00ff\u00d8\u00ff") -> "jpg"
             header.startsWith("\u0089PNG\r\n\u001a\n") -> "png"
@@ -132,6 +213,12 @@ internal object Cbz {
             header.startsWith("ftyphei", 4) || header.startsWith("ftypmif", 4) -> "heic"
             else -> error("Источник вернул не изображение")
         }
+    }
+
+    fun imageExtension(page: File): String {
+        require(page.length() in 1..MAX_PAGE_BYTES) { "Некорректный размер изображения" }
+        val header = page.inputStream().use { it.readNBytesCompat(16) }
+        return imageExtension(header)
     }
 }
 

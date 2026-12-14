@@ -3,6 +3,9 @@ package app.koma.reader.ml
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtSession
 import java.io.File
+import java.nio.FloatBuffer
+import java.util.Arrays
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
@@ -39,13 +42,27 @@ internal data class Box(
 }
 
 internal fun tiles(width: Int, height: Int): List<Box> {
-    fun starts(extent: Int, size: Int): List<Int> {
-        val end = (extent - size).coerceAtLeast(0)
-        return (0 until end step (size * 3 / 4)).toList() + end
+    if (width <= 0 || height <= 0) return emptyList()
+    val longEdge = max(width, height)
+    val shortEdge = min(width, height).coerceAtLeast(1)
+    // Single full-page tile for normal manga pages and standard double-page spreads.
+    if (longEdge <= 2200 && longEdge.toFloat() / shortEdge <= 2.15f) {
+        return listOf(Box(0, 0, width, height))
     }
-    val edge = (min(width, height) * 1.5f).toInt().coerceIn(1024, 2048)
-    return starts(height, edge).flatMap { y ->
-        starts(width, edge).map { x -> Box(x, y, min(x + edge, width), min(y + edge, height)) }
+    fun spans(extent: Int, size: Int): List<Pair<Int, Int>> {
+        // Avoid splitting when the remainder would create >82% overlap trailing slivers.
+        if (extent <= (size * 1.18f).toInt()) return listOf(0 to extent)
+        val travel = extent - size
+        val maxStep = (size * 3 / 4).coerceAtLeast(1)
+        val segments = (travel + maxStep - 1) / maxStep
+        return (0..segments).map { i ->
+            val start = if (i == segments) travel else (travel.toLong() * i / segments).toInt()
+            start to (start + size)
+        }
+    }
+    val edge = (shortEdge * 1.5f).toInt().coerceIn(1024, 2048)
+    return spans(height, edge).flatMap { (y0, y1) ->
+        spans(width, edge).map { (x0, x1) -> Box(x0, y0, x1, y1) }
     }
 }
 
@@ -457,6 +474,162 @@ internal fun cleanOcrText(raw: String, language: String): String {
     return out.toString()
 }
 
+/** Pure geometric representation of an ML Kit recognized word/element in full-page pixel coordinates. */
+internal data class OcrTextElement(
+    val text: String,
+    val box: Box
+)
+
+/** Pure geometric representation of an ML Kit recognized line (with optional word-level elements) in full-page pixel coordinates. */
+internal data class OcrTextLine(
+    val text: String,
+    val box: Box,
+    val elements: List<OcrTextElement> = emptyList()
+)
+
+private data class OcrFragment(val text: String, val box: Box)
+
+/**
+ * Match full-page / full-tile ML Kit recognized lines into ComicDetector speech-bubble boxes.
+ * - Uses a small [marginPx] tolerance so slightly tight detector boxes still capture edge glyphs.
+ * - Splits any line that spans 2+ bubbles (or sticks substantially outside its bubble) at [OcrTextElement]
+ *   granularity so adjacent bubbles never contaminate each other and stray outside-bubble SFX is ignored.
+ * - Sorts matched fragments top-to-bottom / left-to-right (grouping same-row fragments by vertical overlap)
+ *   and runs [cleanOcrText] per bubble; returns "" for missed bubbles so callers can run targeted fallback.
+ */
+internal fun matchMlKitLinesToBubbles(
+    bubbles: List<Box>,
+    lines: List<OcrTextLine>,
+    language: String,
+    marginPx: Int = 8
+): List<String> {
+    if (bubbles.isEmpty()) return emptyList()
+    if (lines.isEmpty()) return List(bubbles.size) { "" }
+
+    val padded = bubbles.map {
+        Box(it.x0 - marginPx, it.y0 - marginPx, it.x1 + marginPx, it.y1 + marginPx, it.score)
+    }
+
+    fun findBestBubble(f: Box): Int {
+        if (f.area <= 0) return -1
+        val cx = (f.x0 + f.x1) * 0.5f
+        val cy = (f.y0 + f.y1) * 0.5f
+        var bestIdx = -1
+        var bestRaw = -1f
+        var bestCenterRaw = false
+        var bestPad = -1f
+        var bestArea = Int.MAX_VALUE
+        for (i in bubbles.indices) {
+            val b = bubbles[i]
+            val pb = padded[i]
+            val padContain = f.containedIn(pb)
+            if (padContain <= 0f) continue
+            val rawContain = f.containedIn(b)
+            val centerRaw = cx >= b.x0 && cx <= b.x1 && cy >= b.y0 && cy <= b.y1
+            val centerPad = cx >= pb.x0 && cx <= pb.x1 && cy >= pb.y0 && cy <= pb.y1
+            val eligible = centerRaw || rawContain >= 0.35f ||
+                (centerPad && padContain >= 0.40f) || padContain >= 0.55f
+            if (!eligible) continue
+            val better = when {
+                bestIdx < 0 -> true
+                abs(rawContain - bestRaw) > 0.01f -> rawContain > bestRaw
+                centerRaw != bestCenterRaw -> centerRaw
+                abs(padContain - bestPad) > 0.01f -> padContain > bestPad
+                else -> b.area < bestArea
+            }
+            if (better) {
+                bestIdx = i
+                bestRaw = rawContain
+                bestCenterRaw = centerRaw
+                bestPad = padContain
+                bestArea = b.area
+            }
+        }
+        return bestIdx
+    }
+
+    val buckets = Array(bubbles.size) { mutableListOf<OcrFragment>() }
+    val joinInline = if (language == "zh" || language == "ja") "" else " "
+
+    for (line in lines) {
+        val text = line.text.trim()
+        if (text.isEmpty() || line.box.area <= 0) continue
+
+        var overlappingBubbles = 0
+        var maxPadContain = 0f
+        for (i in bubbles.indices) {
+            val c = line.box.containedIn(padded[i])
+            if (c > maxPadContain) maxPadContain = c
+            if (c >= 0.08f) overlappingBubbles++
+        }
+
+        val splitElements = line.elements.isNotEmpty() &&
+            (overlappingBubbles >= 2 || (line.elements.size >= 2 && maxPadContain < 0.72f))
+
+        if (!splitElements) {
+            val owner = findBestBubble(line.box)
+            if (owner >= 0) {
+                buckets[owner].add(OcrFragment(text, line.box))
+            }
+        } else {
+            val grouped = LinkedHashMap<Int, MutableList<OcrTextElement>>()
+            for (el in line.elements) {
+                val elText = el.text.trim()
+                if (elText.isEmpty() || el.box.area <= 0) continue
+                val owner = findBestBubble(el.box)
+                if (owner >= 0) {
+                    grouped.getOrPut(owner) { mutableListOf() }.add(el.copy(text = elText))
+                }
+            }
+            val isVerticalLine = line.box.height > line.box.width * 1.8f
+            for ((owner, elems) in grouped) {
+                val ordered = if (isVerticalLine) {
+                    elems.sortedWith(compareBy<OcrTextElement> { it.box.y0 }.thenBy { it.box.x0 })
+                } else {
+                    elems.sortedWith(compareBy<OcrTextElement> { it.box.x0 }.thenBy { it.box.y0 })
+                }
+                val mergedText = ordered.joinToString(joinInline) { it.text }
+                val mergedBox = Box(
+                    x0 = ordered.minOf { it.box.x0 },
+                    y0 = ordered.minOf { it.box.y0 },
+                    x1 = ordered.maxOf { it.box.x1 },
+                    y1 = ordered.maxOf { it.box.y1 }
+                )
+                buckets[owner].add(OcrFragment(mergedText, mergedBox))
+            }
+        }
+    }
+
+    return buckets.map { frags ->
+        if (frags.isEmpty()) return@map ""
+        val verticalMajority = (language == "zh" || language == "ja") &&
+            frags.count { it.box.height > it.box.width * 1.8f } > frags.size / 2
+        val raw = if (verticalMajority) {
+            frags.sortedWith(
+                compareByDescending<OcrFragment> { (it.box.x0 + it.box.x1) / 2 }.thenBy { it.box.y0 }
+            ).joinToString("\n") { it.text }
+        } else {
+            val byCenterY = frags.sortedBy { (it.box.y0 + it.box.y1) / 2 }
+            val rows = mutableListOf<MutableList<OcrFragment>>()
+            for (frag in byCenterY) {
+                val targetRow = rows.firstOrNull { row ->
+                    val refY0 = row.minOf { it.box.y0 }
+                    val refY1 = row.maxOf { it.box.y1 }
+                    val refH = max(1, refY1 - refY0)
+                    val overlapY = min(refY1, frag.box.y1) - max(refY0, frag.box.y0)
+                    overlapY >= min(refH, max(1, frag.box.height)) * 0.45f
+                }
+                if (targetRow != null) targetRow.add(frag) else rows.add(mutableListOf(frag))
+            }
+            rows.sortBy { row -> row.sumOf { (it.box.y0 + it.box.y1) / 2 } / row.size }
+            rows.joinToString("\n") { row ->
+                row.sortedBy { it.box.x0 }.joinToString(joinInline) { it.text }
+            }
+        }
+        cleanOcrText(raw, language)
+    }
+}
+
 internal fun edgeColor(width: Int, height: Int, pixel: (Int, Int) -> Int): Int {
     val colors = IntArray(128)
     for (i in 0 until 32) {
@@ -467,139 +640,147 @@ internal fun edgeColor(width: Int, height: Int, pixel: (Int, Int) -> Int): Int {
         colors[i + 64] = pixel(0, y)
         colors[i + 96] = pixel(width - 1, y)
     }
-    fun median(shift: Int) = colors.map { it ushr shift and 255 }.sorted()[64] shl shift
+    val channel = IntArray(128)
+    fun median(shift: Int): Int {
+        for (i in 0 until 128) channel[i] = colors[i] ushr shift and 255
+        Arrays.sort(channel)
+        return channel[64] shl shift
+    }
     return 0xff000000.toInt() or median(16) or median(8) or median(0)
 }
 
-internal class ComicDetector(private val session: OrtSession) {
-    private val side = 1024
-    private val plane = side * side
-    private val buffer = Onnx.floats(plane * 3)
-    private val flat = FloatArray(plane * 3)
-    private val padVal = 114f / 255f
+internal data class LetterboxTransform(
+    val scale: Float,
+    val left: Float,
+    val top: Float,
+    val scaledWidth: Float,
+    val scaledHeight: Float
+) {
+    val right: Float get() = left + scaledWidth
+    val bottom: Float get() = top + scaledHeight
+}
 
-    fun detect(region: Box, w: Int, h: Int, rowReader: (Int, IntArray) -> Unit): List<Box> {
-        val pixels = IntArray(w * h)
-        val row = IntArray(w)
-        for (y in 0 until h) {
-            rowReader(y, row)
-            System.arraycopy(row, 0, pixels, y * w, w)
-        }
-        return detectPixels(region, pixels, w, h)
+internal fun computeLetterbox(w: Int, h: Int, side: Int = ComicDetector.SIDE): LetterboxTransform {
+    val scale = min(2f, side.toFloat() / max(w, h).coerceAtLeast(1))
+    val scaledW = w * scale
+    val scaledH = h * scale
+    val left = (side - scaledW) / 2f
+    val top = (side - scaledH) / 2f
+    return LetterboxTransform(scale, left, top, scaledW, scaledH)
+}
+
+internal fun mapLetterboxBoxToRegion(
+    lb: Box,
+    region: Box,
+    scale: Float,
+    left: Float,
+    top: Float,
+    srcW: Int,
+    srcH: Int
+): Box {
+    val invScale = 1f / scale
+    fun mapX(value: Float) =
+        region.x0 + ((value - left) * invScale * region.width / srcW).toInt().coerceIn(0, region.width)
+    fun mapY(value: Float) =
+        region.y0 + ((value - top) * invScale * region.height / srcH).toInt().coerceIn(0, region.height)
+    return Box(mapX(lb.x0.toFloat()), mapY(lb.y0.toFloat()), mapX(lb.x1.toFloat()), mapY(lb.y1.toFloat()), lb.score)
+}
+
+private val BYTE_TO_FLOAT = FloatArray(256) { it / 255f }
+
+internal fun packLetterboxPixels(letterboxPixels: IntArray, dst: FloatArray, side: Int = ComicDetector.SIDE) {
+    val plane = side * side
+    val plane2 = plane * 2
+    val lut = BYTE_TO_FLOAT
+    for (i in 0 until plane) {
+        val c = letterboxPixels[i]
+        dst[i] = lut[c ushr 16 and 255]
+        dst[plane + i] = lut[c ushr 8 and 255]
+        dst[plane2 + i] = lut[c and 255]
     }
+}
 
-    fun detectPixels(region: Box, pixels: IntArray, w: Int, h: Int): List<Box> {
-        val scale = min(2f, side.toFloat() / max(w, h))
-        val left = (side - w * scale) / 2f
-        val top = (side - h * scale) / 2f
-        val invScale = 1f / scale
-        val plane2 = plane * 2
-        val maxX = w - 1
-        val maxY = h - 1
-
-        // Bulk bilinear letterbox into contiguous FloatArray, then single FloatBuffer.put().
-        for (y in 0 until side) {
-            val fy = (y - top) * invScale
-            val rowOffset = y * side
-            if (fy < 0f || fy > maxY) {
-                flat.fill(padVal, rowOffset, rowOffset + side)
-                flat.fill(padVal, plane + rowOffset, plane + rowOffset + side)
-                flat.fill(padVal, plane2 + rowOffset, plane2 + rowOffset + side)
-                continue
-            }
-            val y0 = fy.toInt().coerceIn(0, maxY)
-            val y1 = min(y0 + 1, maxY)
-            val wy = fy - y0
-            val wy0 = 1f - wy
-            val row0 = y0 * w
-            val row1 = y1 * w
-            for (x in 0 until side) {
-                val fx = (x - left) * invScale
-                val idx = rowOffset + x
-                if (fx < 0f || fx > maxX) {
-                    flat[idx] = padVal
-                    flat[plane + idx] = padVal
-                    flat[plane2 + idx] = padVal
-                } else {
-                    val x0 = fx.toInt().coerceIn(0, maxX)
-                    val x1 = min(x0 + 1, maxX)
-                    val wx = fx - x0
-                    val wx0 = 1f - wx
-                    val w00 = wx0 * wy0
-                    val w10 = wx * wy0
-                    val w01 = wx0 * wy
-                    val w11 = wx * wy
-                    val c00 = pixels[row0 + x0]
-                    val c10 = pixels[row0 + x1]
-                    val c01 = pixels[row1 + x0]
-                    val c11 = pixels[row1 + x1]
-                    val r = ((c00 ushr 16 and 255) * w00 + (c10 ushr 16 and 255) * w10 +
-                        (c01 ushr 16 and 255) * w01 + (c11 ushr 16 and 255) * w11) / 255f
-                    val g = ((c00 ushr 8 and 255) * w00 + (c10 ushr 8 and 255) * w10 +
-                        (c01 ushr 8 and 255) * w01 + (c11 ushr 8 and 255) * w11) / 255f
-                    val b = ((c00 and 255) * w00 + (c10 and 255) * w10 +
-                        (c01 and 255) * w01 + (c11 and 255) * w11) / 255f
-                    flat[idx] = r
-                    flat[plane + idx] = g
-                    flat[plane2 + idx] = b
-                }
+internal fun fillBilinearLetterbox(
+    pixels: IntArray,
+    w: Int,
+    h: Int,
+    scale: Float,
+    left: Float,
+    top: Float,
+    dst: FloatArray,
+    side: Int = ComicDetector.SIDE,
+    padVal: Float = ComicDetector.PAD_GRAY / 255f
+) {
+    val plane = side * side
+    val plane2 = plane * 2
+    val invScale = 1f / scale
+    val maxX = w - 1
+    val maxY = h - 1
+    for (y in 0 until side) {
+        val fy = (y - top) * invScale
+        val rowOffset = y * side
+        if (fy < 0f || fy > maxY) {
+            dst.fill(padVal, rowOffset, rowOffset + side)
+            dst.fill(padVal, plane + rowOffset, plane + rowOffset + side)
+            dst.fill(padVal, plane2 + rowOffset, plane2 + rowOffset + side)
+            continue
+        }
+        val y0 = fy.toInt().coerceIn(0, maxY)
+        val y1 = min(y0 + 1, maxY)
+        val wy = fy - y0
+        val wy0 = 1f - wy
+        val row0 = y0 * w
+        val row1 = y1 * w
+        for (x in 0 until side) {
+            val fx = (x - left) * invScale
+            val idx = rowOffset + x
+            if (fx < 0f || fx > maxX) {
+                dst[idx] = padVal
+                dst[plane + idx] = padVal
+                dst[plane2 + idx] = padVal
+            } else {
+                val x0 = fx.toInt().coerceIn(0, maxX)
+                val x1 = min(x0 + 1, maxX)
+                val wx = fx - x0
+                val wx0 = 1f - wx
+                val w00 = wx0 * wy0
+                val w10 = wx * wy0
+                val w01 = wx0 * wy
+                val w11 = wx * wy
+                val c00 = pixels[row0 + x0]
+                val c10 = pixels[row0 + x1]
+                val c01 = pixels[row1 + x0]
+                val c11 = pixels[row1 + x1]
+                val r = ((c00 ushr 16 and 255) * w00 + (c10 ushr 16 and 255) * w10 +
+                    (c01 ushr 16 and 255) * w01 + (c11 ushr 16 and 255) * w11) / 255f
+                val g = ((c00 ushr 8 and 255) * w00 + (c10 ushr 8 and 255) * w10 +
+                    (c01 ushr 8 and 255) * w01 + (c11 ushr 8 and 255) * w11) / 255f
+                val b = ((c00 and 255) * w00 + (c10 and 255) * w10 +
+                    (c01 and 255) * w01 + (c11 and 255) * w11) / 255f
+                dst[idx] = r
+                dst[plane + idx] = g
+                dst[plane2 + idx] = b
             }
         }
-        buffer.clear()
-        buffer.put(flat)
-        buffer.rewind()
-
-        fun x(value: Float) = region.x0 + ((value - left) * invScale * region.width / w).toInt().coerceIn(0, region.width)
-        fun y(value: Float) = region.y0 + ((value - top) * invScale * region.height / h).toInt().coerceIn(0, region.height)
-        val boxes = mutableListOf<Box>()
-        Onnx.image(buffer, side).use { input ->
-            session.run(mapOf("images" to input), setOf("blk", "seg")).use { output ->
-                val det = (output.get("blk").orElse(null) as? OnnxTensor)?.floatBuffer
-                    ?: (output[0] as OnnxTensor).floatBuffer
-                val seg = (output.get("seg").orElse(null) as? OnnxTensor)?.floatBuffer
-                val letterBoxes = mutableListOf<Box>()
-                while (det.hasRemaining()) {
-                    val cx = det.get()
-                    val cy = det.get()
-                    val rawW = det.get()
-                    val rawH = det.get()
-                    val confidence = det.get() * max(det.get(), det.get())
-                    if (confidence < 0.32f) continue
-                    val halfW = rawW * 0.54f
-                    val halfH = rawH * 0.54f
-                    val lx0 = (cx - halfW).toInt().coerceIn(0, side - 1)
-                    val ly0 = (cy - halfH).toInt().coerceIn(0, side - 1)
-                    val lx1 = (cx + halfW).toInt().coerceIn(lx0 + 1, side)
-                    val ly1 = (cy + halfH).toInt().coerceIn(ly0 + 1, side)
-                    // Reject non-text artwork/screentone false positives via sigmoid seg text mask.
-                    if (seg != null && confidence < 0.62f && !hasSegText(seg, lx0.toFloat(), ly0.toFloat(), lx1.toFloat(), ly1.toFloat())) {
-                        continue
-                    }
-                    if (lx1 - lx0 >= 4 && ly1 - ly0 >= 4) {
-                        letterBoxes.add(Box(lx0, ly0, lx1, ly1, confidence))
-                    }
-                }
-                val nmsLetter = nmsBoxes(letterBoxes)
-                val finalLetter = if (seg != null) {
-                    val segAt: (Int, Int) -> Float = { px, py -> seg.get(py * side + px) }
-                    val lumaAt: (Int, Int) -> Float = { px, py ->
-                        val idx = py * side + px
-                        flat[idx] * 0.299f + flat[plane + idx] * 0.587f + flat[plane2 + idx] * 0.114f
-                    }
-                    nmsLetter.flatMap { splitDoubleLobe(it, side, segAt, lumaAt) }
-                } else {
-                    nmsLetter
-                }
-                for (lb in finalLetter) {
-                    val box = Box(x(lb.x0.toFloat()), y(lb.y0.toFloat()), x(lb.x1.toFloat()), y(lb.y1.toFloat()), lb.score)
-                    if (box.width >= 6 && box.height >= 6) boxes.add(box)
-                }
-            }
-        }
-        return boxes
     }
+}
 
-    private fun hasSegText(seg: java.nio.FloatBuffer, lx0: Float, ly0: Float, lx1: Float, ly1: Float): Boolean {
+internal fun decodeComicDetections(
+    det: FloatBuffer,
+    seg: FloatBuffer?,
+    flat: FloatArray,
+    side: Int,
+    region: Box,
+    scale: Float,
+    left: Float,
+    top: Float,
+    srcW: Int,
+    srcH: Int
+): List<Box> {
+    val plane = side * side
+    val plane2 = plane * 2
+    fun hasSegText(lx0: Float, ly0: Float, lx1: Float, ly1: Float): Boolean {
+        val mask = seg ?: return true
         val ix0 = lx0.toInt().coerceIn(0, side - 1)
         val iy0 = ly0.toInt().coerceIn(0, side - 1)
         val ix1 = lx1.toInt().coerceIn(ix0 + 1, side)
@@ -613,7 +794,7 @@ internal class ComicDetector(private val session: OrtSession) {
             val base = yy * side
             var xx = ix0
             while (xx < ix1) {
-                val p = seg.get(base + xx)
+                val p = mask.get(base + xx)
                 if (p > peak) peak = p
                 if (p >= 0.30f) hits++
                 total++
@@ -622,6 +803,117 @@ internal class ComicDetector(private val session: OrtSession) {
             yy += step
         }
         return peak >= 0.40f || (total > 0 && hits * 100 / total >= 2)
+    }
+
+    val letterBoxes = mutableListOf<Box>()
+    while (det.remaining() >= 7) {
+        val cx = det.get()
+        val cy = det.get()
+        val rawW = det.get()
+        val rawH = det.get()
+        val confidence = det.get() * max(det.get(), det.get())
+        if (confidence < 0.32f) continue
+        val halfW = rawW * 0.54f
+        val halfH = rawH * 0.54f
+        val lx0 = (cx - halfW).toInt().coerceIn(0, side - 1)
+        val ly0 = (cy - halfH).toInt().coerceIn(0, side - 1)
+        val lx1 = (cx + halfW).toInt().coerceIn(lx0 + 1, side)
+        val ly1 = (cy + halfH).toInt().coerceIn(ly0 + 1, side)
+        // Reject non-text artwork/screentone false positives via sigmoid seg text mask.
+        if (seg != null && confidence < 0.62f && !hasSegText(lx0.toFloat(), ly0.toFloat(), lx1.toFloat(), ly1.toFloat())) {
+            continue
+        }
+        if (lx1 - lx0 >= 4 && ly1 - ly0 >= 4) {
+            letterBoxes.add(Box(lx0, ly0, lx1, ly1, confidence))
+        }
+    }
+    val nmsLetter = nmsBoxes(letterBoxes)
+    val finalLetter = if (seg != null) {
+        val segAt: (Int, Int) -> Float = { px, py -> seg.get(py * side + px) }
+        val lumaAt: (Int, Int) -> Float = { px, py ->
+            val idx = py * side + px
+            flat[idx] * 0.299f + flat[plane + idx] * 0.587f + flat[plane2 + idx] * 0.114f
+        }
+        nmsLetter.flatMap { splitDoubleLobe(it, side, segAt, lumaAt) }
+    } else {
+        nmsLetter
+    }
+    val boxes = mutableListOf<Box>()
+    for (lb in finalLetter) {
+        val box = mapLetterboxBoxToRegion(lb, region, scale, left, top, srcW, srcH)
+        if (box.width >= 6 && box.height >= 6) boxes.add(box)
+    }
+    return boxes
+}
+
+internal class ComicDetector(private val session: OrtSession) {
+    private val side = SIDE
+    private val plane = side * side
+    private val buffer = Onnx.floats(plane * 3)
+    private val flat = FloatArray(plane * 3)
+    private val padVal = PAD_GRAY / 255f
+
+    fun detect(region: Box, w: Int, h: Int, rowReader: (Int, IntArray) -> Unit): List<Box> {
+        val pixels = IntArray(w * h)
+        val row = IntArray(w)
+        for (y in 0 until h) {
+            rowReader(y, row)
+            System.arraycopy(row, 0, pixels, y * w, w)
+        }
+        return detectPixels(region, pixels, w, h)
+    }
+
+    fun detectPixels(region: Box, pixels: IntArray, w: Int, h: Int): List<Box> {
+        val lb = computeLetterbox(w, h, side)
+        fillBilinearLetterbox(pixels, w, h, lb.scale, lb.left, lb.top, flat, side, padVal)
+        return runInference(region, lb.scale, lb.left, lb.top, w, h)
+    }
+
+    /**
+     * Fast native-scaled letterbox path: accepts a pre-scaled 1024x1024 ARGB_8888 letterbox pixel buffer
+     * (e.g. rendered by Android Skia Canvas with FILTER_BITMAP_FLAG) and converts it to planar CHW floats
+     * without running the Kotlin bilinear interpolation loop.
+     */
+    fun detectScaledLetterbox(
+        region: Box,
+        letterboxPixels1024: IntArray,
+        scale: Float,
+        left: Float,
+        top: Float,
+        srcW: Int,
+        srcH: Int
+    ): List<Box> {
+        require(letterboxPixels1024.size >= plane) { "Expected at least $plane pixels for ${side}x${side} letterbox" }
+        packLetterboxPixels(letterboxPixels1024, flat, side)
+        return runInference(region, scale, left, top, srcW, srcH)
+    }
+
+    private fun runInference(
+        region: Box,
+        scale: Float,
+        left: Float,
+        top: Float,
+        srcW: Int,
+        srcH: Int
+    ): List<Box> {
+        buffer.clear()
+        buffer.put(flat)
+        buffer.rewind()
+        return Onnx.image(buffer, side).use { input ->
+            Onnx.shrinkCpuArenaRunOptions().use { runOptions ->
+                session.run(mapOf("images" to input), setOf("blk", "seg"), runOptions).use { output ->
+                    val det = (output.get("blk").orElse(null) as? OnnxTensor)?.floatBuffer
+                        ?: (output[0] as OnnxTensor).floatBuffer
+                    val seg = (output.get("seg").orElse(null) as? OnnxTensor)?.floatBuffer
+                    decodeComicDetections(det, seg, flat, side, region, scale, left, top, srcW, srcH)
+                }
+            }
+        }
+    }
+
+    companion object {
+        const val SIDE = 1024
+        const val PAD_GRAY = 114
     }
 }
 

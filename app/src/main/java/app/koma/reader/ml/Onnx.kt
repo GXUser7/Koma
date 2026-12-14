@@ -4,6 +4,7 @@ import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import android.os.Process
+import android.util.Log
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import java.io.File
@@ -11,9 +12,21 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.nio.LongBuffer
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicLong
 
 internal object Onnx {
+    private const val TAG = "KomaOnnx"
+    private const val OPT_CACHE_DIR = "onnx_opt"
+    private const val OPT_CACHE_VERSION = "v2"
+    private const val STALE_TMP_AGE_MS = 5 * 60 * 1000L
+
     private val env by lazy { OrtEnvironment.getEnvironment() }
+    private val cacheWriteLock = Any()
+    private val optTmpSeq = AtomicLong(0L)
+    private val uncacheableOrtKeys = Collections.synchronizedSet(HashSet<String>())
 
     /** When true (background eco mode), caps ONNX threads to 1–2 and runs inference at BACKGROUND thread priority. */
     @Volatile var backgroundEco: Boolean = false
@@ -50,29 +63,190 @@ internal object Onnx {
         return Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
     }
 
-    fun open(file: File, backgroundEco: Boolean = this.backgroundEco): OrtSession = withEcoPriority(backgroundEco) {
-        OrtSession.SessionOptions().use { options ->
-            val large = file.name.endsWith("_model_quantized.onnx")
-            val perf = perfThreads()
-            val threads = if (backgroundEco) (perf / 2).coerceIn(1, 2) else perf
-            options.setOptimizationLevel(
-                if (large) OrtSession.SessionOptions.OptLevel.BASIC_OPT else OrtSession.SessionOptions.OptLevel.ALL_OPT
-            )
-            // Disable sticky CPU memory arenas so native OCR buffers return to the OS immediately on close()
-            // instead of stacking +0.8–1.5 GB RSS alongside a warm 3–4 GB LLM.
-            options.setCPUArenaAllocator(false)
-            options.setMemoryPatternOptimization(false)
-            options.setIntraOpNumThreads(threads)
-            options.setInterOpNumThreads(1)
-            if (large) {
-                options.addConfigEntry("session.disable_prepacking", "1")
+    /**
+     * `comic-text-detector.onnx` already opens in ~260 ms on pure CPU EP (`MLAS`) without writing a
+     * ~95 MB `.ort` copy to flash; Transformer OCR models (`encoder_int8.onnx`, `decoder_int8.onnx`)
+     * benefit significantly (~2.2 s saved) from `.ort` disk caching.
+     */
+    internal fun supportsOrtDiskCache(file: File): Boolean =
+        !file.name.contains("detector", ignoreCase = true)
+
+    internal fun optCacheFile(file: File, cacheDir: File, large: Boolean): File {
+        val optDir = File(cacheDir, OPT_CACHE_DIR)
+        val safeName = safeModelStem(file)
+        val optTag = if (large) "${OPT_CACHE_VERSION}_basic" else "${OPT_CACHE_VERSION}_all_cpu"
+        return File(optDir, "$safeName-${file.length()}-${file.lastModified()}-$optTag.ort")
+    }
+
+    private fun safeModelStem(file: File): String =
+        file.nameWithoutExtension.replace(Regex("[^A-Za-z0-9._-]"), "_").ifEmpty { "model" }
+
+    /**
+     * RunOptions requesting CPU BFCArena shrinkage after a heavy single-shot pass (e.g. 1024x1024 ComicDetector)
+     * so transient workspace slabs return to the OS immediately without slowing consecutive runs.
+     */
+    internal fun shrinkCpuArenaRunOptions(): OrtSession.RunOptions = OrtSession.RunOptions().apply {
+        runCatching { addRunConfigEntry("memory.enable_memory_arena_shrinkage", "cpu:0") }
+    }
+
+    private fun createSessionWithOptions(
+        modelPath: String,
+        large: Boolean,
+        threads: Int,
+        optLevel: OrtSession.SessionOptions.OptLevel,
+        loadOrtFormat: Boolean,
+        saveOrtPath: String?
+    ): OrtSession = OrtSession.SessionOptions().use { options ->
+        options.setOptimizationLevel(optLevel)
+        // Use pure CPU EP (MLAS ARMv8/v9 NEON) — NEVER addXnnpack(), which in ORT 1.22.0 leaks
+        // ~1.05 GB/run permanently past session.close() and is slower than CPU EP on ComicDetector.
+        // CPU EP's per-session arena frees cleanly on session.close() (~20 MB PSS); keep arena off
+        // only for huge legacy NLLB quantized models so they stay lean.
+        options.setCPUArenaAllocator(!large)
+        options.setMemoryPatternOptimization(!large)
+        options.setIntraOpNumThreads(threads)
+        options.setInterOpNumThreads(1)
+        runCatching { options.addConfigEntry("session.set_denormal_as_zero", "1") }
+        if (loadOrtFormat) {
+            options.addConfigEntry("session.load_model_format", "ORT")
+        }
+        if (saveOrtPath != null) {
+            options.addConfigEntry("session.save_model_format", "ORT")
+            options.setOptimizedModelFilePath(saveOrtPath)
+        }
+        if (large) {
+            options.addConfigEntry("session.disable_prepacking", "1")
+        }
+        env.createSession(modelPath, options)
+    }
+
+    private fun pruneModelOptFiles(optDir: File, safeStem: String, keepName: String?) {
+        if (!optDir.isDirectory) return
+        val now = System.currentTimeMillis()
+        val prefix = "$safeStem-"
+        optDir.listFiles()?.forEach { candidate ->
+            if (candidate.name == keepName || !candidate.name.startsWith(prefix)) return@forEach
+            if (!candidate.name.endsWith(".ort")) return@forEach
+            val isTmp = candidate.name.endsWith(".tmp.ort")
+            if (!isTmp || keepName == null || now - candidate.lastModified() > STALE_TMP_AGE_MS) {
+                runCatching { candidate.delete() }
+            }
+        }
+    }
+
+    private fun commitOptCacheFile(optDir: File, safeStem: String, tmpFile: File, targetFile: File) {
+        if (!tmpFile.isFile || tmpFile.length() <= 0L) {
+            runCatching { tmpFile.delete() }
+            return
+        }
+        synchronized(cacheWriteLock) {
+            if (!targetFile.isFile || targetFile.length() <= 0L) {
+                val moved = tmpFile.renameTo(targetFile) || runCatching {
+                    Files.move(tmpFile.toPath(), targetFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                    true
+                }.getOrDefault(false)
+                if (!moved) {
+                    runCatching { tmpFile.delete() }
+                }
             } else {
-                runCatching {
-                    options.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
+                runCatching { tmpFile.delete() }
+            }
+            pruneModelOptFiles(optDir, safeStem, keepName = targetFile.name)
+        }
+    }
+
+    fun open(
+        file: File,
+        backgroundEco: Boolean = this.backgroundEco,
+        cacheDir: File? = null
+    ): OrtSession = withEcoPriority(backgroundEco) {
+        val large = file.name.endsWith("_model_quantized.onnx")
+        val perf = perfThreads()
+        val threads = if (backgroundEco) (perf / 2).coerceIn(1, 2) else perf
+        val optLevel = if (large) {
+            OrtSession.SessionOptions.OptLevel.BASIC_OPT
+        } else {
+            OrtSession.SessionOptions.OptLevel.ALL_OPT
+        }
+
+        if (cacheDir != null && file.isFile && file.length() > 0L) {
+            val optDir = File(cacheDir, OPT_CACHE_DIR)
+            val safeStem = safeModelStem(file)
+            if (!supportsOrtDiskCache(file)) {
+                synchronized(cacheWriteLock) {
+                    pruneModelOptFiles(optDir, safeStem, keepName = null)
+                }
+            } else {
+                val cacheFile = optCacheFile(file, cacheDir, large)
+                if (cacheFile.name !in uncacheableOrtKeys) {
+                    if (cacheFile.isFile && cacheFile.length() > 0L) {
+                        val loaded = runCatching {
+                            createSessionWithOptions(
+                                modelPath = cacheFile.path,
+                                large = large,
+                                threads = threads,
+                                optLevel = OrtSession.SessionOptions.OptLevel.NO_OPT,
+                                loadOrtFormat = true,
+                                saveOrtPath = null
+                            )
+                        }
+                        if (loaded.isSuccess) return@withEcoPriority loaded.getOrThrow()
+                        uncacheableOrtKeys.add(cacheFile.name)
+                        runCatching {
+                            Log.w(TAG, "Cached ORT load failed for ${cacheFile.name}; disabling cache for this model (${loaded.exceptionOrNull()?.message})")
+                        }
+                        runCatching { cacheFile.delete() }
+                    }
+                    if (cacheFile.name !in uncacheableOrtKeys) {
+                        val dirReady = runCatching { (optDir.isDirectory || optDir.mkdirs()) && optDir.canWrite() }.getOrDefault(false)
+                        if (dirReady) {
+                            val tmpFile = File(optDir, "$safeStem-${System.nanoTime()}-${optTmpSeq.incrementAndGet()}.tmp.ort")
+                            val built = runCatching {
+                                createSessionWithOptions(
+                                    modelPath = file.path,
+                                    large = large,
+                                    threads = threads,
+                                    optLevel = optLevel,
+                                    loadOrtFormat = false,
+                                    saveOrtPath = tmpFile.path
+                                )
+                            }
+                            if (built.isSuccess) {
+                                commitOptCacheFile(optDir, safeStem, tmpFile, cacheFile)
+                                return@withEcoPriority built.getOrThrow()
+                            }
+                            runCatching { tmpFile.delete() }
+                            uncacheableOrtKeys.add(cacheFile.name)
+                            runCatching {
+                                Log.w(TAG, "ORT cache save failed for ${file.name}; falling back to direct open (${built.exceptionOrNull()?.message})")
+                            }
+                        }
+                    }
                 }
             }
-            env.createSession(file.path, options)
         }
+
+        createSessionWithOptions(
+            modelPath = file.path,
+            large = large,
+            threads = threads,
+            optLevel = optLevel,
+            loadOrtFormat = false,
+            saveOrtPath = null
+        )
+    }
+
+    internal fun argmax(values: FloatArray): Int {
+        var winner = 0
+        var best = values[0]
+        for (id in 1 until values.size) {
+            val value = values[id]
+            if (value > best) {
+                best = value
+                winner = id
+            }
+        }
+        return winner
     }
 
     fun floats(size: Int): FloatBuffer =
@@ -89,10 +263,12 @@ internal object Onnx {
 
     /**
      * A single reusable direct buffer for logits avoids a full Java heap copy
-     * of every previous timestep on each decoder call.
+     * of every previous timestep on each decoder call, while bulk-reading only
+     * the final timestep into a reusable FloatArray for fast argmax.
      */
     class Greedy(private val session: OrtSession, private val vocab: Int, private val limit: Int) {
         private val buffer = floats(vocab * limit)
+        private val row = FloatArray(vocab)
 
         suspend fun decode(
             inputs: Map<String, OnnxTensor>, prefix: LongArray, eos: Long
@@ -104,6 +280,7 @@ internal object Onnx {
             for (length in prefix.size..limit) {
                 currentCoroutineContext().ensureActive()
                 val view = buffer.duplicate()
+                view.clear()
                 view.limit(length * vocab)
                 val shape = longArrayOf(1, length.toLong(), vocab.toLong())
                 OnnxTensor.createTensor(env, view, shape).use { result ->
@@ -114,15 +291,10 @@ internal object Onnx {
                     }
                 }
                 val start = (length - 1) * vocab
-                var winner = 0
-                var best = buffer.get(start)
-                for (id in 1 until vocab) {
-                    val value = buffer.get(start + id)
-                    if (value > best) {
-                        best = value
-                        winner = id
-                    }
-                }
+                val slice = buffer.duplicate()
+                slice.position(start)
+                slice.get(row)
+                val winner = argmax(row)
                 if (winner.toLong() == eos) return answer
                 if (winner == lastToken) {
                     if (++repeatRun >= 8) return answer

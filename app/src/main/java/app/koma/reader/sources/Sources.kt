@@ -490,7 +490,7 @@ class Sources internal constructor(private val client: OkHttpClient) {
         page.headers.forEach { (name, value) -> request.header(name, value) }
         kotatsu.sources[page.sourceId]?.let { request.tag(ParserSource::class.java, it.parser.source) }
         // Keep the permit until the entire response body has finished streaming.
-        hosts.getOrPut(url.host) { Semaphore(3) }.withPermit {
+        hosts.computeIfAbsent(url.host) { Semaphore(5) }.withPermit {
             val context = currentCoroutineContext()
             client.fetch(request.build()) { response ->
                 if (response.body.contentType()?.subtype == "html") throw VerificationRequired(page.url)

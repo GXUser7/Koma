@@ -2,6 +2,7 @@ package app.koma.reader.ml
 
 import android.os.PowerManager
 import java.io.File
+import java.nio.FloatBuffer
 import java.nio.file.Files
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -1311,5 +1312,229 @@ class PipelineTest {
         assertEquals(0, LlamaEngine.resolveLlamaGpuTokenDelayMs(BackendKind.LLAMA_VULKAN, PowerMode.FOREGROUND, explicitDelayMs = -10))
         assertEquals(200, LlamaEngine.resolveLlamaGpuTokenDelayMs(BackendKind.LLAMA_VULKAN, PowerMode.FOREGROUND, explicitDelayMs = 500))
         assertEquals(0, LlamaEngine.resolveLlamaGpuTokenDelayMs(BackendKind.LLAMA_CPU, PowerMode.FOREGROUND, explicitDelayMs = 15))
+    }
+
+    @Test fun tilesReturnsSingleTileForNormalMangaAndSpreadsAndCleanStripsForWebtoons() {
+        // Normal manga pages and standard double-page spreads must NOT be split into redundant overlapping tiles.
+        assertEquals(listOf(Box(0, 0, 1000, 1600)), tiles(1000, 1600))
+        assertEquals(listOf(Box(0, 0, 1125, 1600)), tiles(1125, 1600))
+        assertEquals(listOf(Box(0, 0, 2000, 1500)), tiles(2000, 1500))
+        assertEquals(listOf(Box(0, 0, 2200, 1600)), tiles(2200, 1600))
+
+        // Tall webtoons must be covered end-to-end by overlapping strips without tiny >85% overlap trailing slivers.
+        val webtoon = tiles(800, 6000)
+        assertTrue("Webtoon 800x6000 must produce multiple vertical tiles", webtoon.size >= 5)
+        assertEquals(0, webtoon.first().y0)
+        assertEquals(6000, webtoon.last().y1)
+        assertTrue(webtoon.all { it.x0 == 0 && it.x1 == 800 })
+        for ((a, b) in webtoon.zipWithNext()) {
+            assertTrue("Adjacent tiles must advance monotonically: $a -> $b", b.y0 > a.y0)
+            assertTrue("Adjacent tiles must overlap so seam bubbles are never cut: $a -> $b", a.y1 > b.y0)
+            val overlapFrac = (a.y1 - b.y0).toFloat() / a.height
+            assertTrue("Overlap must be >= 25% ($overlapFrac) for $a -> $b", overlapFrac >= 0.24f)
+            assertTrue("Overlap must stay <= 85% (no tiny trailing sliver, got $overlapFrac) for $a -> $b", overlapFrac <= 0.85f)
+        }
+
+        // Giant 19,000px webtoon also stays free of >85% trailing slivers.
+        val giant = tiles(720, 19_000)
+        assertEquals(0, giant.first().y0)
+        assertEquals(19_000, giant.last().y1)
+        for ((a, b) in giant.zipWithNext()) {
+            val overlapFrac = (a.y1 - b.y0).toFloat() / a.height
+            assertTrue("Giant webtoon overlap must stay in [0.24, 0.85], got $overlapFrac", overlapFrac in 0.24f..0.85f)
+        }
+    }
+
+    @Test fun matchMlKitLinesToBubblesHandlesMultiLineSplitAdjacentElementsAndFallback() {
+        val leftBubble = Box(50, 100, 220, 260, 0.92f)
+        val rightBubble = Box(236, 100, 420, 260, 0.90f)
+        val missedBubble = Box(500, 400, 560, 460, 0.85f)
+        val tightBubble = Box(80, 320, 220, 390, 0.88f)
+        val bubbles = listOf(leftBubble, rightBubble, missedBubble, tightBubble)
+
+        val lines = listOf(
+            // Single ML Kit line accidentally spanning BOTH leftBubble and rightBubble -> must split by elements!
+            OcrTextLine(
+                text = "HOLD ON! NOT SO FAST!",
+                box = Box(62, 120, 408, 148),
+                elements = listOf(
+                    OcrTextElement("HOLD", Box(62, 121, 125, 148)),
+                    OcrTextElement("ON!", Box(132, 120, 178, 147)),
+                    OcrTextElement("NOT", Box(246, 120, 294, 147)),
+                    OcrTextElement("SO", Box(300, 121, 332, 148)),
+                    OcrTextElement("FAST!", Box(338, 120, 408, 148))
+                )
+            ),
+            // Second & third lines inside leftBubble with hyphenated linebreak + slight Y jitter across same row.
+            OcrTextLine("THIS IS A PRO-", Box(64, 162, 205, 188)),
+            OcrTextLine("BLEM!", Box(78, 196, 165, 222)),
+            // Second line inside rightBubble merged with stray outside SFX element -> stray SFX must be dropped!
+            OcrTextLine(
+                text = "RUN AWAY! BOOM",
+                box = Box(250, 165, 580, 195),
+                elements = listOf(
+                    OcrTextElement("RUN", Box(250, 166, 300, 193)),
+                    OcrTextElement("AWAY!", Box(308, 165, 395, 194)),
+                    OcrTextElement("BOOM", Box(510, 168, 580, 195))
+                )
+            ),
+            // Slightly tight detector box: text overhangs left edge by 5px (within 8px tolerance margin).
+            OcrTextLine("I'M OK!", Box(75, 340, 215, 370)),
+            // Pure background SFX far outside every bubble -> must be ignored.
+            OcrTextLine("MENACING", Box(650, 50, 780, 90))
+        )
+
+        val matched = matchMlKitLinesToBubbles(bubbles, lines, language = "en")
+        assertEquals(4, matched.size)
+        assertEquals("Hold on! This is a problem!", matched[0])
+        assertEquals("Not so fast! Run away!", matched[1])
+        assertEquals("Unmatched bubble must return empty string to trigger fixed-canvas fallback", "", matched[2])
+        assertEquals("I'm OK!", matched[3])
+
+        // Vertical spanning line across two stacked bubbles must also split cleanly by elements.
+        val topBubble = Box(100, 50, 220, 180, 0.9f)
+        val botBubble = Box(100, 210, 220, 340, 0.9f)
+        val verticalSpan = listOf(
+            OcrTextLine(
+                text = "你好世界",
+                box = Box(145, 70, 175, 320),
+                elements = listOf(
+                    OcrTextElement("你", Box(145, 70, 175, 110)),
+                    OcrTextElement("好", Box(145, 118, 175, 160)),
+                    OcrTextElement("世", Box(145, 225, 175, 268)),
+                    OcrTextElement("界", Box(145, 275, 175, 320))
+                )
+            )
+        )
+        assertEquals(
+            listOf("你好", "世界"),
+            matchMlKitLinesToBubbles(listOf(topBubble, botBubble), verticalSpan, language = "zh")
+        )
+    }
+
+    @Test fun detectScaledLetterboxMatchesDetectPixelsPlanarInputAndCoordinates() {
+        // 1. Verify exact planar CHW equivalence on a 1:1 1024x768 tile (top/bottom padded with PAD_GRAY=114).
+        val srcW = 1024
+        val srcH = 768
+        val srcPixels = IntArray(srcW * srcH) { idx ->
+            val x = idx % srcW
+            val y = idx / srcW
+            val r = (x * 255) / (srcW - 1)
+            val g = (y * 255) / (srcH - 1)
+            val b = ((x + y) * 127) / (srcW + srcH - 2)
+            (0xff shl 24) or (r shl 16) or (g shl 8) or b
+        }
+        val lb = computeLetterbox(srcW, srcH, ComicDetector.SIDE)
+        assertEquals(1.0f, lb.scale, 1e-6f)
+        assertEquals(0.0f, lb.left, 1e-6f)
+        assertEquals(128.0f, lb.top, 1e-6f)
+
+        val padArgb = (0xff shl 24) or (ComicDetector.PAD_GRAY shl 16) or (ComicDetector.PAD_GRAY shl 8) or ComicDetector.PAD_GRAY
+        val letterbox1024 = IntArray(ComicDetector.SIDE * ComicDetector.SIDE) { padArgb }
+        for (y in 0 until srcH) {
+            System.arraycopy(srcPixels, y * srcW, letterbox1024, (y + 128) * ComicDetector.SIDE, srcW)
+        }
+
+        val flatBilinear = FloatArray(ComicDetector.SIDE * ComicDetector.SIDE * 3)
+        val flatPacked = FloatArray(ComicDetector.SIDE * ComicDetector.SIDE * 3)
+        fillBilinearLetterbox(srcPixels, srcW, srcH, lb.scale, lb.left, lb.top, flatBilinear, ComicDetector.SIDE)
+        packLetterboxPixels(letterbox1024, flatPacked, ComicDetector.SIDE)
+        for (i in flatBilinear.indices) {
+            assertEquals("Planar mismatch at index $i", flatBilinear[i], flatPacked[i], 1e-5f)
+        }
+
+        // 2. Verify decodeComicDetections produces identical page-coordinate Boxes for both paths,
+        //    including non-zero tile offsets and subsampled regions.
+        val detData = floatArrayOf(
+            // High-confidence bubble 1 at letterbox center (320, 400), size 180x120
+            320f, 400f, 180f, 120f, 0.95f, 0.90f, 0.10f,
+            // High-confidence bubble 2 at letterbox center (760, 620), size 140x200
+            760f, 620f, 140f, 200f, 0.92f, 0.12f, 0.88f,
+            // Low-confidence noise box below 0.32 -> must be filtered out
+            500f, 500f, 80f, 80f, 0.20f, 0.50f, 0.50f
+        )
+        val region = Box(100, 2400, 2148, 3936) // 2x subsampled region (2048x1536 -> 1024x768)
+        val boxesFromBilinear = decodeComicDetections(
+            det = FloatBuffer.wrap(detData),
+            seg = null,
+            flat = flatBilinear,
+            side = ComicDetector.SIDE,
+            region = region,
+            scale = lb.scale,
+            left = lb.left,
+            top = lb.top,
+            srcW = srcW,
+            srcH = srcH
+        )
+        val boxesFromScaled = decodeComicDetections(
+            det = FloatBuffer.wrap(detData),
+            seg = null,
+            flat = flatPacked,
+            side = ComicDetector.SIDE,
+            region = region,
+            scale = lb.scale,
+            left = lb.left,
+            top = lb.top,
+            srcW = srcW,
+            srcH = srcH
+        )
+        assertEquals(2, boxesFromBilinear.size)
+        assertEquals(boxesFromBilinear, boxesFromScaled)
+
+        // 3. Verify coordinate round-trip across portrait (1000x1600), spread (2200x1600), and upscaled small tile (400x300).
+        for ((w, h) in listOf(1000 to 1600, 2200 to 1600, 400 to 300)) {
+            val t = computeLetterbox(w, h, ComicDetector.SIDE)
+            val fullRegion = Box(0, 0, w, h)
+            val pageBox = Box(w / 5, h / 4, w * 4 / 5, h * 3 / 4, 0.9f)
+            val inLetterbox = Box(
+                (t.left + pageBox.x0 * t.scale).toInt(),
+                (t.top + pageBox.y0 * t.scale).toInt(),
+                (t.left + pageBox.x1 * t.scale).toInt(),
+                (t.top + pageBox.y1 * t.scale).toInt(),
+                0.9f
+            )
+            val mappedBack = mapLetterboxBoxToRegion(inLetterbox, fullRegion, t.scale, t.left, t.top, w, h)
+            assertTrue("Mapped x0 (${mappedBack.x0}) near ${pageBox.x0} for ${w}x$h", kotlin.math.abs(mappedBack.x0 - pageBox.x0) <= 3)
+            assertTrue("Mapped y0 (${mappedBack.y0}) near ${pageBox.y0} for ${w}x$h", kotlin.math.abs(mappedBack.y0 - pageBox.y0) <= 3)
+            assertTrue("Mapped x1 (${mappedBack.x1}) near ${pageBox.x1} for ${w}x$h", kotlin.math.abs(mappedBack.x1 - pageBox.x1) <= 3)
+            assertTrue("Mapped y1 (${mappedBack.y1}) near ${pageBox.y1} for ${w}x$h", kotlin.math.abs(mappedBack.y1 - pageBox.y1) <= 3)
+        }
+    }
+
+    @Test fun onnxOptCacheKeyInvalidatesOnFileChangeAndArgmaxFindsExactWinner() {
+        val tempDir = Files.createTempDirectory("koma-onnx-cache-test").toFile()
+        try {
+            val cacheDir = File(tempDir, "cache")
+            val detector = File(tempDir, "comic-text-detector.onnx").apply { writeBytes(ByteArray(64) { 3 }) }
+            val model = File(tempDir, "encoder_int8.onnx").apply { writeBytes(ByteArray(128) { 1 }) }
+            val decoder = File(tempDir, "decoder_int8.onnx").apply { writeBytes(ByteArray(128) { 4 }) }
+            assertFalse("ComicDetector CNN must skip ORT disk cache (XNNPACK com.ms.internal.nhwc::Conv)", Onnx.supportsOrtDiskCache(detector))
+            assertTrue(Onnx.supportsOrtDiskCache(model))
+            assertTrue(Onnx.supportsOrtDiskCache(decoder))
+
+            val key1 = Onnx.optCacheFile(model, cacheDir, large = false)
+            assertEquals("onnx_opt", key1.parentFile?.name)
+            assertTrue(key1.name.endsWith(".ort"))
+            assertTrue(key1.name.contains("128"))
+            assertTrue(key1.name.contains("v2_all_cpu"))
+
+            // Size change invalidates cache filename.
+            model.writeBytes(ByteArray(256) { 2 })
+            val key2 = Onnx.optCacheFile(model, cacheDir, large = false)
+            assertNotEquals(key1.name, key2.name)
+
+            // Opt mode difference (large BASIC vs small ALL+CPU) produces distinct cache files.
+            val keyLarge = Onnx.optCacheFile(model, cacheDir, large = true)
+            assertNotEquals(key2.name, keyLarge.name)
+            assertTrue(keyLarge.name.contains("v2_basic"))
+
+            // Bulk-read Greedy argmax helper picks exact winner across negative and positive logits.
+            assertEquals(0, Onnx.argmax(floatArrayOf(5.0f, 1.0f, -2.0f)))
+            assertEquals(2, Onnx.argmax(floatArrayOf(-9.5f, -3.2f, -1.1f, -4.0f)))
+            assertEquals(3, Onnx.argmax(floatArrayOf(0.0f, 1.2f, 1.2f, 4.75f)))
+            assertEquals(0, Onnx.argmax(floatArrayOf(-12.3f)))
+        } finally {
+            tempDir.deleteRecursively()
+        }
     }
 }

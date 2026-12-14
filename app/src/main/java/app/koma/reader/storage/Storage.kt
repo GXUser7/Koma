@@ -16,11 +16,15 @@ import app.koma.reader.ml.TranslatedPage
 import app.koma.reader.ml.TranslationContext
 import app.koma.reader.ml.normalizeProfile
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
+
+private const val OCR_CHUNK_SIZE = 12
 
 interface StorageHost {
     val storage: Storage
@@ -406,7 +410,7 @@ class Storage(context: Context) {
         if (needsOcr.isEmpty()) return@withContext
         val dir = pageDir(chapter).apply { mkdirs() }
         var ocrDone = 0
-        for (chunk in needsOcr.chunked(2)) {
+        for (chunk in needsOcr.chunked(OCR_CHUNK_SIZE)) {
             ensureActive()
             Stages.yieldToForegroundIfWaiting()
             val extracted = mutableListOf<BurstPage>()
@@ -414,8 +418,8 @@ class Storage(context: Context) {
                 for (idx in chunk) {
                     ensureActive()
                     val tmp = File.createTempFile("auto_ocr_${idx}_", ".part", dir)
-                    extractPage(source, pages, idx, tmp)
                     extracted.add(BurstPage(idx, tmp))
+                    extractPage(source, pages, idx, tmp)
                 }
                 translator.ocrBatch(
                     pages = extracted,
@@ -443,7 +447,7 @@ class Storage(context: Context) {
      * 2-pass chapter pre-translation for DownloadAndTranslateWorker:
      * - Fails fast if the chosen translator model is not installed yet (never hangs on 3.6 GB download).
      * - Protects warm LLM from ON_STOP / TRIM_MEMORY_UI_HIDDEN via [MangaTranslator.runAsBackgroundWorker].
-     * - Pass 1: Burst-OCR uncached pages in small chunks of 4, yielding to foreground Reader between chunks.
+     * - Pass 1: Burst-OCR uncached pages in chunks of 12, yielding to foreground Reader between chunks.
      * - Pass 2: Translate every page sequentially in ONE warm LLM session + cached chapter prefix.
      */
     internal suspend fun translateChapterStored(
@@ -464,11 +468,12 @@ class Storage(context: Context) {
             val needsOcr = pages.indices.filter { idx ->
                 dao.translation(chapter.key, idx)?.data?.language != lang
             }
-            // Pass 1 (0%..40%): Burst-OCR uncached pages in small chunks of 2 temp files (low RAM & Reader contention).
+            // Pass 1 (0%..40%): Burst-OCR uncached pages in chunks of 12 temp files (~3-10 MB on disk)
+            // to avoid reopening ONNX/ML Kit every 2 pages while still yielding to foreground Reader.
             if (needsOcr.isNotEmpty()) {
                 val dir = pageDir(chapter).apply { mkdirs() }
                 var ocrDone = 0
-                for (chunk in needsOcr.chunked(2)) {
+                for (chunk in needsOcr.chunked(OCR_CHUNK_SIZE)) {
                     ensureActive()
                     Stages.yieldToForegroundIfWaiting()
                     val extracted = mutableListOf<BurstPage>()
@@ -476,8 +481,8 @@ class Storage(context: Context) {
                         for (idx in chunk) {
                             ensureActive()
                             val tmp = File.createTempFile("ocr_${idx}_", ".part", dir)
-                            extractPage(source, pages, idx, tmp)
                             extracted.add(BurstPage(idx, tmp))
+                            extractPage(source, pages, idx, tmp)
                         }
                         translator.ocrBatch(
                             pages = extracted,
@@ -604,12 +609,14 @@ class Storage(context: Context) {
             if (local.file(chapter) == null) {
                 require(chapter.sourceId != "local") { "Книга удалена" }
                 val pages = pages(chapter)
+                val completed = AtomicInteger(0)
                 Cbz.write(books.chapterPath(chapter, "cbz"), pages.size) { index, tmp ->
-                    ensureActive()
+                    currentCoroutineContext().ensureActive()
                     val cached = pageDir(chapter).resolve("$index.img")
                     if (cached.isFile) cached.copyTo(tmp, overwrite = true) else download(pages[index], tmp)
-                    ensureActive()
-                    onPage((index + 1f) / pages.size)
+                    currentCoroutineContext().ensureActive()
+                    val done = completed.incrementAndGet()
+                    onPage(done.toFloat() / pages.size)
                 }
             }
             db.withTransaction {

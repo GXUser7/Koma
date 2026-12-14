@@ -106,12 +106,18 @@ void init_backends() {
         }
         __android_log_print(
             ANDROID_LOG_INFO, kLogTag,
-            "Vulkan env defaults: LOW_PRIORITY=%s NO_SPIN_WAIT=%s mali=%d DISABLE_COOPMAT=%s MAX_NODES=%s",
+            "Vulkan env defaults: LOW_PRIORITY=%s NO_SPIN_WAIT=%s mali=%d DISABLE_COOPMAT=%s MAX_NODES=%s "
+            "MALI_MV_MAX_N=%s MALI_MV_CHUNK=%s MALI_ROLL_BK=%s MALI_TUNE_S=%s VK_UBATCH=%s",
             getenv("GGML_VK_LOW_PRIORITY") ? getenv("GGML_VK_LOW_PRIORITY") : "(unset)",
             getenv("GGML_VK_NO_SPIN_WAIT") ? getenv("GGML_VK_NO_SPIN_WAIT") : "(unset)",
             is_mali ? 1 : 0,
             getenv("GGML_VK_DISABLE_COOPMAT") ? getenv("GGML_VK_DISABLE_COOPMAT") : "(unset)",
-            getenv("GGML_VK_MAX_NODES_PER_SUBMIT") ? getenv("GGML_VK_MAX_NODES_PER_SUBMIT") : "(unset)");
+            getenv("GGML_VK_MAX_NODES_PER_SUBMIT") ? getenv("GGML_VK_MAX_NODES_PER_SUBMIT") : "(unset)",
+            getenv("GGML_VK_MALI_MV_MAX_N") ? getenv("GGML_VK_MALI_MV_MAX_N") : "(default)",
+            getenv("GGML_VK_MALI_MV_CHUNK") ? getenv("GGML_VK_MALI_MV_CHUNK") : "(default)",
+            getenv("GGML_VK_MALI_ROLL_BK") ? getenv("GGML_VK_MALI_ROLL_BK") : "(default)",
+            getenv("GGML_VK_MALI_TUNE_S_TILE") ? getenv("GGML_VK_MALI_TUNE_S_TILE") : "(default)",
+            getenv("KOMA_VK_UBATCH") ? getenv("KOMA_VK_UBATCH") : "(default)");
 #ifdef GGML_BACKEND_DL
         Dl_info info{};
         if (dladdr(reinterpret_cast<void *>(&init_backends), &info) != 0 && info.dli_fname != nullptr) {
@@ -282,6 +288,16 @@ struct Session {
             // Shorter Vulkan microbatches keep each mobile GPU prefill dispatch under a few ms.
             cp.n_batch = is_vulkan ? 256 : 512;
             cp.n_ubatch = is_vulkan ? 64 : 256;
+            if (is_vulkan) {
+                if (const char * ub_env = getenv("KOMA_VK_UBATCH"); ub_env && ub_env[0] != '\0') {
+                    char * end = nullptr;
+                    const long v = strtol(ub_env, &end, 10);
+                    if (end != ub_env && *end == '\0' && v >= 1) {
+                        cp.n_ubatch = static_cast<uint32_t>(
+                            std::clamp<long>(v, 1L, static_cast<long>(cp.n_batch)));
+                    }
+                }
+            }
             const int threads = detect_perf_threads();
             cp.n_threads = threads;
             cp.n_threads_batch = threads;
@@ -670,6 +686,13 @@ struct Session {
             kv_tokens = target_tokens;
         } else {
             kv_tokens.clear();
+        }
+        // Vulkan submits prompt prefill asynchronously; synchronize before stopping the prefill
+        // timer and emitting phase-1 progress so prefill_ms reflects real GPU work instead of
+        // leaking into decode_ms on the first llama_get_logits_ith() (which calls synchronize() anyway).
+        if (active_backend == 2) {
+            llama_synchronize(ctx.get());
+            check_cancelled(env, thread, isInterrupted);
         }
         const auto t_prefill_end = std::chrono::steady_clock::now();
         emit_progress(1, 0);

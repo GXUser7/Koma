@@ -54,7 +54,7 @@ internal fun onlineClient(
 ): OkHttpClient.Builder {
     val registry = ParserHeaders(userAgent, headers, browserUserAgent)
     return OkHttpClient.Builder()
-        .dispatcher(okhttp3.Dispatcher().apply { maxRequestsPerHost = 3 })
+        .dispatcher(okhttp3.Dispatcher().apply { maxRequestsPerHost = 6 })
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(45, TimeUnit.SECONDS)
         .followSslRedirects(false)

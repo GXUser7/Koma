@@ -4,14 +4,24 @@ import app.koma.reader.core.Chapter
 import app.koma.reader.core.Manga
 import app.koma.reader.ml.SpeechBubble
 import app.koma.reader.ml.TranslatedPage
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.util.Base64
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
@@ -245,6 +255,225 @@ class StorageTest {
         assertFalse(shouldRunAutoOcr("fr", modelsReady = true))
         assertFalse(shouldRunAutoOcr("en", modelsReady = false))
         assertFalse(shouldRunAutoOcr("ja", modelsReady = false))
+    }
+
+    @Test fun cbzParallelWritePreservesOrderCrcAndRunsConcurrently() = runBlocking {
+        val cbz = folder.newFile("parallel.cbz")
+        val pages = List(10) { idx ->
+            when (idx % 3) {
+                0 -> png + byteArrayOf(idx.toByte(), (idx * 7).toByte())
+                1 -> gif + byteArrayOf(idx.toByte(), (idx * 13).toByte())
+                else -> byteArrayOf('B'.code.toByte(), 'M'.code.toByte(), idx.toByte(), 42, 99)
+            }
+        }
+        val expectedNames = pages.indices.map { idx ->
+            val ext = when (idx % 3) {
+                0 -> "png"
+                1 -> "gif"
+                else -> "bmp"
+            }
+            (idx + 1).toString().padStart(6, '0') + "." + ext
+        }
+
+        val inFlight = AtomicInteger(0)
+        val peakInFlight = AtomicInteger(0)
+        val concurrentGate = CountDownLatch(3)
+
+        Cbz.write(cbz, pages.size, concurrency = 4) { i, tmp ->
+            val current = inFlight.incrementAndGet()
+            peakInFlight.accumulateAndGet(current) { a, b -> if (b > a) b else a }
+            try {
+                if (i < 3) {
+                    concurrentGate.countDown()
+                    concurrentGate.await(2, TimeUnit.SECONDS)
+                }
+                // Deliberately invert completion order so out-of-order fetch completion proves
+                // the ZIP stream still writes entries strictly in order 0..N-1.
+                delay(((pages.size - i) % 4) * 15L)
+                tmp.writeBytes(pages[i])
+            } finally {
+                inFlight.decrementAndGet()
+            }
+        }
+
+        assertTrue("Expected concurrent fetches (>= 2), saw ${peakInFlight.get()}", peakInFlight.get() >= 2)
+        assertTrue("Expected bounded concurrency (<= 4), saw ${peakInFlight.get()}", peakInFlight.get() <= 4)
+
+        val names = Cbz.names(cbz)
+        assertEquals(expectedNames, names)
+        ZipFile(cbz).use { zip ->
+            names.forEach { name ->
+                val entry = zip.getEntry(name)
+                assertEquals(ZipEntry.STORED, entry.method)
+                assertEquals(entry.size, entry.compressedSize)
+                assertNotEquals(0L, entry.crc)
+            }
+        }
+
+        val out = folder.newFile("extracted")
+        pages.indices.forEach { i ->
+            Cbz.extract(cbz, names[i], out)
+            assertArrayEquals("Mismatch on page $i", pages[i], out.readBytes())
+        }
+        assertEquals(setOf(cbz, out), folder.root.listFiles()!!.toSet())
+    }
+
+    @Test fun cbzParallelWriteCleansUpPartFilesOnFailureAndCancellation() = runBlocking {
+        val cbz = folder.newFile("atomic.cbz")
+        Cbz.write(cbz, 1) { _, tmp -> tmp.writeBytes(png) }
+        val original = cbz.readBytes()
+
+        val failure = runCatching {
+            Cbz.write(cbz, 8, concurrency = 4) { i, tmp ->
+                if (i == 1) {
+                    delay(20)
+                    throw IOException("network drop")
+                }
+                tmp.writeBytes(png)
+                if (i >= 2) delay(150)
+            }
+        }.exceptionOrNull()
+        assertTrue("Expected IOException, got $failure", failure is IOException)
+        assertArrayEquals(original, cbz.readBytes())
+        assertEquals(listOf(cbz), folder.root.listFiles()!!.toList())
+
+        val started = AtomicInteger(0)
+        val twoStarted = CompletableDeferred<Unit>()
+        val job = launch(Dispatchers.Default) {
+            Cbz.write(cbz, 8, concurrency = 4) { _, tmp ->
+                tmp.writeBytes(png)
+                if (started.incrementAndGet() >= 2) twoStarted.complete(Unit)
+                delay(5_000)
+            }
+        }
+        withTimeout(2_000) { twoStarted.await() }
+        job.cancelAndJoin()
+        assertArrayEquals(original, cbz.readBytes())
+        assertEquals(listOf(cbz), folder.root.listFiles()!!.toList())
+    }
+
+    @Test fun cbzLargePageExceedingInMemoryLimitUsesStreamingFallback() = runBlocking {
+        val cbz = folder.newFile("large.cbz")
+        val largeSize = 8 * 1024 * 1024 + 128
+        Cbz.write(cbz, 2, concurrency = 2) { i, tmp ->
+            if (i == 0) {
+                tmp.outputStream().buffered().use { out ->
+                    out.write(byteArrayOf('B'.code.toByte(), 'M'.code.toByte()))
+                    val block = ByteArray(64 * 1024) { 0x5A }
+                    var remaining = largeSize - 2
+                    while (remaining > 0) {
+                        val chunk = minOf(remaining, block.size)
+                        out.write(block, 0, chunk)
+                        remaining -= chunk
+                    }
+                }
+            } else {
+                tmp.writeBytes(png)
+            }
+        }
+        val names = Cbz.names(cbz)
+        assertEquals(listOf("000001.bmp", "000002.png"), names)
+        val out = folder.newFile("large_out")
+        Cbz.extract(cbz, names[0], out)
+        assertEquals(largeSize.toLong(), out.length())
+        Cbz.extract(cbz, names[1], out)
+        assertArrayEquals(png, out.readBytes())
+        assertEquals(setOf(cbz, out), folder.root.listFiles()!!.toSet())
+    }
+
+    @Test fun queueEvaluatorPrioritizesUndownloadedChaptersAheadOfStoredTranslations() {
+        val chStored1 = Chapter("stored-1", "book", "site", 1.0, "en")
+        val chStored2 = Chapter("stored-2", "book", "site", 2.0, "ja")
+        val chPendingTranslate = Chapter("pending-tr", "book", "site", 3.0, "en")
+        val chPendingPlain = Chapter("pending-dl", "book", "site", 4.0, "en")
+        val tasks = listOf(
+            DownloadTask(chStored1, translate = true, progress = 0.5f, state = "QUEUED", immediate = true),
+            DownloadTask(chStored2, translate = true, progress = 0.5f, state = "QUEUED", immediate = false),
+            DownloadTask(chPendingTranslate, translate = true, progress = 0f, state = "QUEUED", immediate = false),
+            DownloadTask(chPendingPlain, translate = false, progress = 0f, state = "QUEUED", immediate = false)
+        )
+        val downloaded = mutableSetOf(chStored1.key, chStored2.key)
+
+        val first = evaluateQueueTasks(
+            tasks = tasks,
+            isDownloaded = { it.key in downloaded },
+            isOnline = true,
+            chargingOnlySetting = false,
+            isDeviceCharging = true
+        )
+        assertEquals(chPendingTranslate.key, first.nextRunnable?.key)
+        assertTrue(first.hasImmediateRunnable)
+
+        downloaded.add(chPendingTranslate.key)
+        val second = evaluateQueueTasks(
+            tasks = tasks,
+            isDownloaded = { it.key in downloaded },
+            isOnline = true,
+            chargingOnlySetting = false,
+            isDeviceCharging = true
+        )
+        assertEquals(chPendingPlain.key, second.nextRunnable?.key)
+
+        val remainingTranslate = tasks.filter { it.key != chPendingPlain.key }
+        val third = evaluateQueueTasks(
+            tasks = remainingTranslate,
+            isDownloaded = { it.key in downloaded },
+            isOnline = true,
+            chargingOnlySetting = false,
+            isDeviceCharging = true
+        )
+        assertEquals(chStored1.key, third.nextRunnable?.key)
+
+        val offline = evaluateQueueTasks(
+            tasks = tasks,
+            isDownloaded = { it.key == chStored1.key || it.key == chStored2.key },
+            isOnline = false,
+            chargingOnlySetting = false,
+            isDeviceCharging = true
+        )
+        assertEquals(chStored1.key, offline.nextRunnable?.key)
+        assertTrue(offline.hasNetworkBlocked)
+    }
+
+    @Test fun progressThrottleCoalescesIntermediateUpdatesAndPreservesBoundaries() {
+        val throttle = ProgressThrottle(dbIntervalMs = 250L, notifIntervalMs = 350L)
+
+        val d0 = throttle.evaluate("DOWNLOADING", 0f, "Скачивание главы…", nowMs = 1_000L)
+        assertEquals(0f, d0.progress, 0.0001f)
+        assertTrue(d0.writeDb)
+        assertTrue(d0.notify)
+
+        val d1 = throttle.evaluate("DOWNLOADING", 0.10f, null, nowMs = 1_100L)
+        assertEquals(0.10f, d1.progress, 0.0001f)
+        assertFalse(d1.writeDb)
+        assertFalse(d1.notify)
+
+        val d2 = throttle.evaluate("DOWNLOADING", 0.05f, null, nowMs = 1_260L)
+        assertEquals(0.10f, d2.progress, 0.0001f)
+        assertTrue(d2.writeDb)
+        assertFalse(d2.notify)
+
+        val d3 = throttle.evaluate("DOWNLOADING", 0.40f, null, nowMs = 1_360L)
+        assertEquals(0.40f, d3.progress, 0.0001f)
+        assertFalse(d3.writeDb)
+        assertTrue(d3.notify)
+
+        val d4 = throttle.evaluate("DOWNLOADING", 1.0f, null, nowMs = 1_380L)
+        assertEquals(1.0f, d4.progress, 0.0001f)
+        assertTrue(d4.writeDb)
+        assertTrue(d4.notify)
+
+        val d5 = throttle.evaluate("TRANSLATING", 0.5f, "Подготовка перевода · 10 стр.", nowMs = 1_390L)
+        assertEquals(0.5f, d5.progress, 0.0001f)
+        assertTrue(d5.writeDb)
+        assertTrue(d5.notify)
+
+        val d6 = throttle.evaluate("TRANSLATING", 0.55f, "Поиск текста · 1 / 10 стр.", nowMs = 1_400L)
+        assertTrue(d6.writeDb)
+        assertTrue(d6.notify)
+        val d7 = throttle.evaluate("TRANSLATING", 0.56f, "Поиск текста · 1 / 10 стр.", nowMs = 1_410L)
+        assertFalse(d7.writeDb)
+        assertFalse(d7.notify)
     }
 
     // Одна страница PDF с таблицей xref. Здесь проверяется копирование потока SAF.
