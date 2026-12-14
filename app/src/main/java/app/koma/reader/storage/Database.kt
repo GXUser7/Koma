@@ -191,6 +191,9 @@ abstract class KomaDao {
     @Query("SELECT * FROM download_queue ORDER BY created")
     abstract fun tasks(): Flow<List<DownloadTask>>
 
+    @Query("SELECT * FROM download_queue ORDER BY created")
+    abstract suspend fun taskList(): List<DownloadTask>
+
     @Query("SELECT * FROM download_queue WHERE `key` = :key")
     abstract suspend fun task(key: String): DownloadTask?
 
@@ -199,6 +202,12 @@ abstract class KomaDao {
 
     @Query("UPDATE download_queue SET state=:state, progress=:progress, error=:error WHERE `key`=:key AND request=:request AND state != 'PAUSED'")
     abstract suspend fun advance(key: String, request: String, state: String, progress: Float, error: String?): Int
+
+    @Query("UPDATE download_queue SET state='QUEUED', error=NULL WHERE state IN ('DOWNLOADING', 'TRANSLATING')")
+    abstract suspend fun resetActiveTasks(): Int
+
+    @Query("UPDATE download_queue SET state='QUEUED', error=NULL WHERE `key`=:key AND request=:request AND state IN ('DOWNLOADING', 'TRANSLATING')")
+    abstract suspend fun resetTaskIfActive(key: String, request: String): Int
 
     @Query("DELETE FROM download_queue WHERE `key`=:key AND request=:request")
     abstract suspend fun removeTask(key: String, request: String)

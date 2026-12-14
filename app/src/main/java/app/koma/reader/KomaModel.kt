@@ -1,22 +1,15 @@
 package app.koma.reader
 
 import android.net.Uri
-import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.koma.reader.core.*
-import app.koma.reader.ml.ModelNotInstalledException
-import app.koma.reader.ml.ReaderPrefetchCore
-import app.koma.reader.ml.Stages
-import app.koma.reader.ml.normalizeProfile
 import app.koma.reader.sources.VerificationRequired
 import app.koma.reader.storage.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
 import kotlinx.serialization.json.Json
-import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicReference
 
 data class Catalog(
     val trending: List<Manga> = emptyList(),
@@ -34,6 +27,7 @@ class KomaModel(val app: KomaApp) : AndroidViewModel(app) {
     val dao = storage.dao
     val sources = app.sources
     val settings = app.settings
+    val readerError = app.readerController.pageError
     val books = dao.all().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val tasks = dao.tasks().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val catalog = MutableStateFlow(Catalog())
@@ -47,58 +41,23 @@ class KomaModel(val app: KomaApp) : AndroidViewModel(app) {
     private var detailJob: Job? = null
     private var feedsJob: Job? = null
     private val progressLock = kotlinx.coroutines.sync.Mutex()
-    private val readerRevision = AtomicInteger(0)
-    private val activeReaderSession = AtomicReference<Pair<Chapter, List<Page>>?>(null)
 
-    private val readerPrefetch = ReaderPrefetchCore(
-        scope = viewModelScope,
-        isReady = { chapterKey, pageIdx, lang, prof ->
-            storage.isPageTranslated(chapterKey, pageIdx, lang, prof)
-        },
-        processPage = { chapterKey, pageIdx, lang, prof, isPrefetchNow ->
-            val session = activeReaderSession.get() ?: return@ReaderPrefetchCore
-            if (session.first.key != chapterKey) return@ReaderPrefetchCore
-            try {
-                storage.translateReaderPage(
-                    chapter = session.first,
-                    pages = session.second,
-                    page = pageIdx,
-                    language = lang,
-                    profileId = prof,
-                    isPrefetchNow = isPrefetchNow
-                ) { idx, result ->
-                    if (!isPrefetchNow() && result.bubbles.isEmpty()) {
-                        message("На странице ${idx + 1} текст не найден")
+    init {
+        viewModelScope.launch {
+            app.readerController.events.collect { event ->
+                when (event) {
+                    is ReaderUiEvent.Message -> message(event.text)
+                    is ReaderUiEvent.ChallengeRequired -> challenge.value = Challenge(event.url) {
+                        app.readerController.retryAfterChallenge()
                     }
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: ModelNotInstalledException) {
-                // Handled by TranslationStatus.ModelMissing / ModelIncomplete / DownloadingModel banner.
-            } catch (t: Throwable) {
-                // Foreground errors are surfaced via TranslationStatus.Error; log background prefetch failures cleanly.
-                Log.w("KomaPrefetch", "Prefetch/reader page $pageIdx failed (${t.javaClass.simpleName}): ${t.message}")
             }
-        },
-        onState = { chapterKey, activePage, inFlightPage, prefetchingPage ->
-            val total = activeReaderSession.get()?.second?.size ?: 0
-            storage.translator.updatePrefetch(chapterKey, activePage, inFlightPage, prefetchingPage, total)
-        },
-        onAllReady = {
-            storage.translator.clearStatus()
-        },
-        onAbortCurrent = {
-            storage.translator.cancelReaderActive()
-        },
-        onForegroundDemand = { active ->
-            Stages.setForegroundDemand(active)
-        },
-        onPromoteInFlight = { pageIdx ->
-            storage.translator.promoteInFlightToForeground(pageIdx)
         }
-    )
+        refresh(false)
+    }
 
-    init { refresh(false) }
+    fun cachedReaderPages(chapterKey: String): List<Page>? =
+        app.readerController.cachedPages(chapterKey)
 
     fun requestReaderTranslation(
         chapter: Chapter,
@@ -109,23 +68,13 @@ class KomaModel(val app: KomaApp) : AndroidViewModel(app) {
         enabled: Boolean,
         forceImmediate: Boolean = false
     ) {
-        val lang = language.lowercase().substringBefore('-')
-        if (!enabled || lang == "ru" || pages.isEmpty() || visiblePage !in pages.indices) {
-            stopReaderTranslation(closingReader = false)
-            return
-        }
-        activeReaderSession.set(chapter to pages)
-        val rev = if (forceImmediate) readerRevision.incrementAndGet() else readerRevision.get()
-        readerPrefetch.request(
-            demand = ReaderPrefetchCore.Demand(
-                chapterKey = chapter.key,
-                totalPages = pages.size,
-                visiblePage = visiblePage,
-                language = lang,
-                profile = normalizeProfile(profile),
-                lookahead = 2,
-                revision = rev
-            ),
+        app.readerController.request(
+            chapter = chapter,
+            pages = pages,
+            visiblePage = visiblePage,
+            language = language,
+            profile = profile,
+            enabled = enabled,
             forceImmediate = forceImmediate
         )
     }
@@ -137,26 +86,20 @@ class KomaModel(val app: KomaApp) : AndroidViewModel(app) {
         language: String,
         profile: String
     ) = action {
-        readerPrefetch.stop()
-        dao.removeTranslation(chapter.key, page)
-        requestReaderTranslation(
-            chapter = chapter,
-            pages = pages,
-            visiblePage = page,
-            language = language,
-            profile = profile,
-            enabled = true,
-            forceImmediate = true
-        )
+        app.readerController.retranslate(chapter, pages, page, language, profile)
     }
 
     fun stopReaderTranslation(closingReader: Boolean = false) {
-        readerPrefetch.stop()
-        storage.translator.clearStatus()
-        if (closingReader) {
-            activeReaderSession.set(null)
-            storage.translator.onReaderClosed()
-        }
+        app.readerController.stop(closingReader = closingReader)
+    }
+
+    fun onReaderDisposed() {
+        app.readerController.onReaderDisposed()
+    }
+
+    override fun onCleared() {
+        app.readerController.onViewModelCleared()
+        super.onCleared()
     }
 
     fun message(text: String) { messages.trySend(text) }

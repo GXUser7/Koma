@@ -1,6 +1,8 @@
 package app.koma.reader.ml
 
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.yield
@@ -42,10 +44,9 @@ internal object Stages {
      * pauses while a foreground Reader request is waiting so Reader never starves.
      */
     suspend fun yieldToForegroundIfWaiting() {
-        var waited = 0
-        while (hasForegroundDemand && waited < 80) {
-            delay(50L)
-            waited++
+        while (hasForegroundDemand) {
+            currentCoroutineContext().ensureActive()
+            delay(100L)
         }
         yield()
     }

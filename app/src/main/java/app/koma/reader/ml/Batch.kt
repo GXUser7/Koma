@@ -1,5 +1,6 @@
 package app.koma.reader.ml
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -364,9 +365,15 @@ internal object Batch {
             val finalRu = if (!firstBad) {
                 first
             } else {
-                val second = runCatching {
+                val second = try {
                     parsePlamo3Output(generate(dynamic, plamo3Sampling(retry = true)))
-                }.getOrDefault("")
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: MemoryPressureException) {
+                    throw e
+                } catch (_: Throwable) {
+                    ""
+                }
                 val secondClean = second.isNotBlank() && !hasRepetitionLoop(second) && !hasCjkLeak(second)
                 when {
                     secondClean -> second
@@ -583,20 +590,39 @@ internal object Batch {
         // 1. Retry colliding adjacent duplicate bubbles INDIVIDUALLY so neither can see or clone the neighbor!
         for (idx in duplicateIndices.sorted()) {
             val one = listOf(initial[idx].copy(ru = ""))
-            runCatching { parse(retryGenerate(one), one).single() }
-                .getOrNull()
-                ?.let { retriedById[it.id] = it }
+            val retried = try {
+                parse(retryGenerate(one), one).single()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: MemoryPressureException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
+            retried?.let { retriedById[it.id] = it }
         }
 
         // 2. Retry remaining repetition-loop bubbles together once (with single-bubble fallback on parse error).
         val loopedOnly = (loopedIndices - duplicateIndices).sorted().map { initial[it].copy(ru = "") }
         if (loopedOnly.isNotEmpty()) {
-            val loopedResults = runCatching {
+            val loopedResults = try {
                 parse(retryGenerate(loopedOnly), loopedOnly).associateBy { it.id }
-            }.getOrElse {
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: MemoryPressureException) {
+                throw e
+            } catch (_: Throwable) {
                 if (loopedOnly.size > 1) {
                     loopedOnly.mapNotNull { b ->
-                        runCatching { parse(retryGenerate(listOf(b)), listOf(b)).single() }.getOrNull()
+                        try {
+                            parse(retryGenerate(listOf(b)), listOf(b)).single()
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: MemoryPressureException) {
+                            throw e
+                        } catch (_: Throwable) {
+                            null
+                        }
                     }.associateBy { it.id }
                 } else {
                     emptyMap()

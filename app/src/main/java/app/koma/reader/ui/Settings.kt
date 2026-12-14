@@ -90,6 +90,7 @@ fun Settings(close: () -> Unit) {
         }
         Toggle("Только по Wi-Fi",pref.wifi) { value -> model.configure { it.copy(wifi = value) } }
         Toggle("Предпереводить только на зарядке",pref.charging) { value -> model.configure { it.copy(charging = value) } }
+        Meta("Касается автоскачивания новых глав. Ручной запуск переводит сразу.")
         Section("Трекеры")
         Provider.entries.forEachIndexed { i,p ->
             Segment(i,2,action = { auth = p }) {

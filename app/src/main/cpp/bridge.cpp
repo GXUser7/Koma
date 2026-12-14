@@ -4,12 +4,14 @@
 #include <android/log.h>
 #include <dlfcn.h>
 #include <jni.h>
+#include <sys/system_properties.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -68,10 +70,31 @@ int detect_perf_threads() {
     return std::clamp(perf_cores, 2, 6);
 }
 
+bool is_mali_gpu_device() {
+    char prop[PROP_VALUE_MAX] = {};
+    for (const char * key : {"ro.hardware.vulkan", "ro.hardware.egl", "ro.board.platform"}) {
+        prop[0] = '\0';
+        if (__system_property_get(key, prop) > 0) {
+            std::string v(prop);
+            std::transform(v.begin(), v.end(), v.begin(), ::tolower);
+            if (v.find("mali") != std::string::npos || v.find("zuma") != std::string::npos) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void init_backends() {
     static std::once_flag once;
     std::call_once(once, [] {
         llama_log_set(android_log_callback, nullptr);
+        if (is_mali_gpu_device()) {
+            // Mali-G715 (Pixel Tensor G4) cooperative-matrix Vulkan shaders cause severe prefill
+            // slowdowns / garbled output on longer prompts; disable coopmat before loading ggml-vulkan.
+            setenv("GGML_VK_DISABLE_COOPMAT", "1", 0);
+            __android_log_print(ANDROID_LOG_INFO, kLogTag, "Mali GPU detected: set GGML_VK_DISABLE_COOPMAT=1");
+        }
 #ifdef GGML_BACKEND_DL
         Dl_info info{};
         if (dladdr(reinterpret_cast<void *>(&init_backends), &info) != 0 && info.dli_fname != nullptr) {
@@ -96,6 +119,7 @@ void init_backends() {
                 "libggml-cpu.so",
             };
             ggml_backend_load("libggml-opencl.so");
+            ggml_backend_load("libggml-vulkan.so");
             int best_score = 0;
             const char * best_lib = nullptr;
             for (const char * lib : kCpuCandidates) {
@@ -147,8 +171,31 @@ ggml_backend_dev_t find_adreno_opencl_device() {
     return nullptr;
 }
 
+ggml_backend_dev_t find_vulkan_gpu_device() {
+    init_backends();
+    const size_t n_dev = ggml_backend_dev_count();
+    for (size_t i = 0; i < n_dev; ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        const auto type = ggml_backend_dev_type(dev);
+        if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            const char * name = ggml_backend_dev_name(dev);
+            const char * desc = ggml_backend_dev_description(dev);
+            std::string n = name ? name : "";
+            std::string d = desc ? desc : "";
+            std::transform(d.begin(), d.end(), d.begin(), ::tolower);
+            if (n.find("Vulkan") != std::string::npos &&
+                d.find("llvmpipe") == std::string::npos &&
+                d.find("swiftshader") == std::string::npos &&
+                d.find("lavapipe") == std::string::npos) {
+                return dev;
+            }
+        }
+    }
+    return nullptr;
+}
+
 bool has_opencl_gpu_device() {
-    return find_adreno_opencl_device() != nullptr;
+    return find_adreno_opencl_device() != nullptr || find_vulkan_gpu_device() != nullptr;
 }
 
 void fill_candidates(const float * logits, int n_vocab, std::vector<llama_token_data> & out) {
@@ -158,32 +205,51 @@ void fill_candidates(const float * logits, int n_vocab, std::vector<llama_token_
     }
 }
 
+bool session_abort_callback(void * data) {
+    auto * flag = static_cast<std::atomic<bool> *>(data);
+    return flag && flag->load(std::memory_order_acquire);
+}
+
 struct Session {
+    // Declared before model/ctx so cancelled strictly outlives ctx's abort callback during destruction.
+    std::atomic<bool> cancelled{false};
     Model model{nullptr, llama_model_free};
     Context ctx{nullptr, llama_free};
     std::mutex run_mu;
-    std::atomic<bool> cancelled{false};
-    int active_backend{0}; // 0 = LLAMA_CPU, 1 = LLAMA_OPENCL
+    int active_backend{0}; // 0 = LLAMA_CPU, 1 = LLAMA_OPENCL, 2 = LLAMA_VULKAN
+    std::atomic<int> desired_threads{0};
+    std::atomic<int> desired_threads_batch{0};
+    int applied_threads{0};
+    int applied_threads_batch{0};
 
     std::vector<llama_token> prefix_tokens;
     std::vector<uint8_t> prefix_partial_state;
     bool prefix_ready{false};
 
+    ~Session() {
+        if (ctx) {
+            llama_set_abort_callback(ctx.get(), nullptr, nullptr);
+        }
+    }
+
     Session(const std::string & path, int requested_ctx, bool prefer_gpu, bool allow_repack) {
         init_backends();
         ggml_backend_dev_t adreno_dev = prefer_gpu ? find_adreno_opencl_device() : nullptr;
+        ggml_backend_dev_t vulkan_dev = prefer_gpu ? find_vulkan_gpu_device() : nullptr;
         ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
 
-        auto try_init = [&](bool gpu, ggml_type type_k, ggml_type type_v) -> bool {
+        auto try_init = [&](ggml_backend_dev_t dev, int backend_code, ggml_type type_k, ggml_type type_v) -> bool {
+            const bool is_gpu = backend_code != 0;
             auto mp = llama_model_default_params();
-            ggml_backend_dev_t devs[2] = { gpu ? adreno_dev : cpu_dev, nullptr };
+            ggml_backend_dev_t devs[2] = { dev, nullptr };
             if (devs[0] != nullptr) {
                 mp.devices = devs;
             }
-            mp.n_gpu_layers = gpu ? 999 : 0;
+            mp.n_gpu_layers = is_gpu ? 999 : 0;
             mp.load_mode = LLAMA_LOAD_MODE_MMAP;
-            // On <= 6 GB phones, disabling extra_bufts avoids +1.1-1.4 GB anonymous repack buffer alongside mmap.
-            mp.use_extra_bufts = allow_repack;
+            // On GPU offload, skip CPU weight repack buffers to save 1.1-1.4 GB RAM & load time;
+            // on CPU, allow_repack respects device RAM budget.
+            mp.use_extra_bufts = is_gpu ? false : allow_repack;
             Model m(llama_model_load_from_file(path.c_str(), mp), llama_model_free);
             if (!m) return false;
 
@@ -206,31 +272,62 @@ struct Session {
 
             model = std::move(m);
             ctx = std::move(c);
-            active_backend = gpu ? 1 : 0;
+            active_backend = backend_code;
+            applied_threads = threads;
+            applied_threads_batch = threads;
+            desired_threads.store(threads, std::memory_order_relaxed);
+            desired_threads_batch.store(threads, std::memory_order_relaxed);
+            llama_set_abort_callback(ctx.get(), session_abort_callback, &cancelled);
+            const char * bname = backend_code == 2 ? "VULKAN" : (backend_code == 1 ? "OPENCL" : "CPU");
             __android_log_print(
                 ANDROID_LOG_INFO, kLogTag,
                 "Session ready: backend=%s threads=%d n_ctx=%u kv=(%d,%d) repack=%d",
-                gpu ? "OPENCL" : "CPU", threads, cp.n_ctx, (int)type_k, (int)type_v, allow_repack ? 1 : 0);
+                bname, threads, cp.n_ctx, (int)type_k, (int)type_v, mp.use_extra_bufts ? 1 : 0);
             return true;
         };
 
         bool ok = false;
         if (adreno_dev != nullptr) {
-            ok = try_init(true, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0)
-                || try_init(true, GGML_TYPE_Q8_0, GGML_TYPE_F16);
+            ok = try_init(adreno_dev, 1, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0)
+                || try_init(adreno_dev, 1, GGML_TYPE_Q8_0, GGML_TYPE_F16);
+        }
+        if (!ok && vulkan_dev != nullptr) {
+            ok = try_init(vulkan_dev, 2, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0)
+                || try_init(vulkan_dev, 2, GGML_TYPE_F16, GGML_TYPE_F16);
         }
         if (!ok) {
-            ok = try_init(false, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0)
-                || try_init(false, GGML_TYPE_Q8_0, GGML_TYPE_F16)
-                || try_init(false, GGML_TYPE_F16, GGML_TYPE_F16);
+            ok = try_init(cpu_dev, 0, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0)
+                || try_init(cpu_dev, 0, GGML_TYPE_Q8_0, GGML_TYPE_F16)
+                || try_init(cpu_dev, 0, GGML_TYPE_F16, GGML_TYPE_F16);
         }
         if (!ok) {
             throw std::runtime_error("Cannot load GGUF model or allocate llama.cpp context");
         }
     }
 
+    void set_threads(int n_threads, int n_threads_batch) {
+        const int t = std::clamp(n_threads, 1, 16);
+        const int tb = std::clamp(n_threads_batch, 1, 16);
+        desired_threads.store(t, std::memory_order_release);
+        desired_threads_batch.store(tb, std::memory_order_release);
+        if (run_mu.try_lock()) {
+            std::lock_guard<std::mutex> guard(run_mu, std::adopt_lock);
+            apply_pending_threads_locked();
+        }
+    }
+
+    void apply_pending_threads_locked() {
+        const int t = desired_threads.load(std::memory_order_acquire);
+        const int tb = desired_threads_batch.load(std::memory_order_acquire);
+        if (ctx && t > 0 && tb > 0 && (t != applied_threads || tb != applied_threads_batch)) {
+            llama_set_n_threads(ctx.get(), static_cast<int32_t>(t), static_cast<int32_t>(tb));
+            applied_threads = t;
+            applied_threads_batch = tb;
+        }
+    }
+
     void check_cancelled(JNIEnv * env, jobject thread, jmethodID isInterrupted) const {
-        if (cancelled.load(std::memory_order_relaxed)) {
+        if (cancelled.load(std::memory_order_acquire)) {
             throw std::runtime_error("Translation cancelled");
         }
         if (env && thread && isInterrupted && env->CallBooleanMethod(thread, isInterrupted)) {
@@ -266,6 +363,7 @@ struct Session {
                 batch.logits[j] = (request_last_logit && (offset + j == n_tokens - 1)) ? 1 : 0;
             }
             if (llama_decode(ctx.get(), batch) != 0) {
+                check_cancelled(env, thread, isInterrupted);
                 return false;
             }
         }
@@ -288,7 +386,8 @@ struct Session {
 
     bool prepare_prefix(const std::string & prefix) {
         std::lock_guard<std::mutex> guard(run_mu);
-        cancelled.store(false, std::memory_order_relaxed);
+        cancelled.store(false, std::memory_order_release);
+        apply_pending_threads_locked();
         prefix_tokens.clear();
         prefix_partial_state.clear();
         prefix_ready = false;
@@ -375,7 +474,8 @@ struct Session {
         jobject progress_cb
     ) {
         std::lock_guard<std::mutex> guard(run_mu);
-        cancelled.store(false, std::memory_order_relaxed);
+        cancelled.store(false, std::memory_order_release);
+        apply_pending_threads_locked();
         jmethodID isInterrupted = nullptr;
         if (env && thread) {
             jclass cls = env->GetObjectClass(thread);
@@ -483,6 +583,7 @@ struct Session {
 
         for (; cur_pos < max_pos; ++cur_pos) {
             check_cancelled(env, thread, isInterrupted);
+            apply_pending_threads_locked();
             const float * logits = llama_get_logits_ith(ctx.get(), -1);
             if (!logits) break;
 
@@ -577,6 +678,7 @@ struct Session {
                 step_batch.seq_id[0][0] = 0;
                 step_batch.logits[0] = 1;
                 if (llama_decode(ctx.get(), step_batch) != 0) {
+                    check_cancelled(env, thread, isInterrupted);
                     throw std::runtime_error("llama.cpp token decode failed");
                 }
             }
@@ -636,7 +738,7 @@ void close_session(int64_t id) {
         }
     }
     if (removed) {
-        removed->cancelled.store(true, std::memory_order_relaxed);
+        removed->cancelled.store(true, std::memory_order_release);
     }
     // `removed` drops here (or when any in-flight generate() finishes holding its shared_ptr).
 }
@@ -744,7 +846,16 @@ Java_app_koma_reader_ml_LlamaNative_nativeGenerate(
 extern "C" JNIEXPORT void JNICALL
 Java_app_koma_reader_ml_LlamaNative_nativeCancel(JNIEnv *, jobject, jlong handle) {
     if (auto s = lookup_session(static_cast<int64_t>(handle))) {
-        s->cancelled.store(true, std::memory_order_relaxed);
+        s->cancelled.store(true, std::memory_order_release);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_app_koma_reader_ml_LlamaNative_nativeSetThreads(
+    JNIEnv *, jobject, jlong handle, jint nThreads, jint nThreadsBatch
+) {
+    if (auto s = lookup_session(static_cast<int64_t>(handle))) {
+        s->set_threads(static_cast<int>(nThreads), static_cast<int>(nThreadsBatch));
     }
 }
 

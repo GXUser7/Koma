@@ -3,6 +3,7 @@ package app.koma.reader.ml
 import ai.onnxruntime.OnnxTensor
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
+import android.os.Process
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import java.io.File
@@ -13,6 +14,24 @@ import java.nio.LongBuffer
 
 internal object Onnx {
     private val env by lazy { OrtEnvironment.getEnvironment() }
+
+    /** When true (background eco mode), caps ONNX threads to 1–2 and runs inference at BACKGROUND thread priority. */
+    @Volatile var backgroundEco: Boolean = false
+
+    internal inline fun <R> withEcoPriority(eco: Boolean = backgroundEco, block: () -> R): R {
+        if (!eco) return block()
+        val prev = runCatching { Process.getThreadPriority(Process.myTid()) }.getOrNull()
+        if (prev != null) {
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
+        }
+        return try {
+            block()
+        } finally {
+            if (prev != null) {
+                runCatching { Process.setThreadPriority(prev) }
+            }
+        }
+    }
 
     /** Detect big/performance CPU cores from sysfs; fall back to 4 threads. */
     fun perfThreads(): Int {
@@ -31,26 +50,29 @@ internal object Onnx {
         return Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
     }
 
-    fun open(file: File): OrtSession = OrtSession.SessionOptions().use { options ->
-        val large = file.name.endsWith("_model_quantized.onnx")
-        val threads = perfThreads()
-        options.setOptimizationLevel(
-            if (large) OrtSession.SessionOptions.OptLevel.BASIC_OPT else OrtSession.SessionOptions.OptLevel.ALL_OPT
-        )
-        // Disable sticky CPU memory arenas so native OCR buffers return to the OS immediately on close()
-        // instead of stacking +0.8–1.5 GB RSS alongside a warm 3–4 GB LLM.
-        options.setCPUArenaAllocator(false)
-        options.setMemoryPatternOptimization(false)
-        options.setIntraOpNumThreads(threads)
-        options.setInterOpNumThreads(1)
-        if (large) {
-            options.addConfigEntry("session.disable_prepacking", "1")
-        } else {
-            runCatching {
-                options.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
+    fun open(file: File, backgroundEco: Boolean = this.backgroundEco): OrtSession = withEcoPriority(backgroundEco) {
+        OrtSession.SessionOptions().use { options ->
+            val large = file.name.endsWith("_model_quantized.onnx")
+            val perf = perfThreads()
+            val threads = if (backgroundEco) (perf / 2).coerceIn(1, 2) else perf
+            options.setOptimizationLevel(
+                if (large) OrtSession.SessionOptions.OptLevel.BASIC_OPT else OrtSession.SessionOptions.OptLevel.ALL_OPT
+            )
+            // Disable sticky CPU memory arenas so native OCR buffers return to the OS immediately on close()
+            // instead of stacking +0.8–1.5 GB RSS alongside a warm 3–4 GB LLM.
+            options.setCPUArenaAllocator(false)
+            options.setMemoryPatternOptimization(false)
+            options.setIntraOpNumThreads(threads)
+            options.setInterOpNumThreads(1)
+            if (large) {
+                options.addConfigEntry("session.disable_prepacking", "1")
+            } else {
+                runCatching {
+                    options.addXnnpack(mapOf("intra_op_num_threads" to threads.toString()))
+                }
             }
+            env.createSession(file.path, options)
         }
-        env.createSession(file.path, options)
     }
 
     fun floats(size: Int): FloatBuffer =
@@ -86,7 +108,9 @@ internal object Onnx {
                 val shape = longArrayOf(1, length.toLong(), vocab.toLong())
                 OnnxTensor.createTensor(env, view, shape).use { result ->
                     tokens(sequence.copyOf(length)).use { ids ->
-                        session.run(inputs + ("input_ids" to ids), mapOf("logits" to result)).close()
+                        withEcoPriority {
+                            session.run(inputs + ("input_ids" to ids), mapOf("logits" to result)).close()
+                        }
                     }
                 }
                 val start = (length - 1) * vocab

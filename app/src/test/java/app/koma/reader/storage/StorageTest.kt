@@ -137,6 +137,116 @@ class StorageTest {
         assertTrue(releases.isNew(previous.copy(language = "en", number = 13.0)))
     }
 
+    @Test fun reconcileResetsOrphanedActiveTasksOnlyWhenWorkerStopped() {
+        val ch1 = Chapter("1", "book", "site", 1.0, "en")
+        val ch2 = Chapter("2", "book", "site", 2.0, "ja")
+        val ch3 = Chapter("3", "book", "site", 3.0, "en")
+        val ch4 = Chapter("4", "book", "site", 4.0, "ko")
+        val tasks = listOf(
+            DownloadTask(ch1, translate = true, progress = 0.25f, state = "DOWNLOADING", error = "stale"),
+            DownloadTask(ch2, translate = true, progress = 0.72f, state = "TRANSLATING", error = null),
+            DownloadTask(ch3, translate = true, progress = 0.50f, state = "PAUSED", error = null),
+            DownloadTask(ch4, translate = true, progress = 0.60f, state = "ERROR", error = "boom")
+        )
+        // Running worker -> states stay untouched.
+        assertEquals(tasks, reconcileTaskStates(tasks, queueWorkerRunning = true))
+
+        // Stopped/dead worker -> DOWNLOADING & TRANSLATING reset to QUEUED, PAUSED/ERROR preserved.
+        val reconciled = reconcileTaskStates(tasks, queueWorkerRunning = false)
+        assertEquals("QUEUED", reconciled[0].state)
+        assertNull(reconciled[0].error)
+        assertEquals(0.25f, reconciled[0].progress, 0.0001f)
+        assertEquals("QUEUED", reconciled[1].state)
+        assertNull(reconciled[1].error)
+        assertEquals(0.72f, reconciled[1].progress, 0.0001f)
+        assertEquals("PAUSED", reconciled[2].state)
+        assertEquals("ERROR", reconciled[3].state)
+        assertEquals("boom", reconciled[3].error)
+    }
+
+    @Test fun chargerGateAppliesOnlyToUnattendedDownloadedTranslateTasks() {
+        val chapter = Chapter("1", "book", "site", 1.0, "en")
+        val unattended = DownloadTask(chapter, translate = true, progress = 0.5f, state = "QUEUED", immediate = false)
+        val explicit = unattended.copy(immediate = true)
+        val plainDownload = unattended.copy(translate = false)
+
+        assertTrue(isTaskWaitingForCharger(unattended, chargingOnlySetting = true, isDeviceCharging = false, isChapterDownloaded = true))
+        assertFalse(isTaskWaitingForCharger(unattended, chargingOnlySetting = true, isDeviceCharging = true, isChapterDownloaded = true))
+        assertFalse(isTaskWaitingForCharger(unattended, chargingOnlySetting = false, isDeviceCharging = false, isChapterDownloaded = true))
+        assertFalse(isTaskWaitingForCharger(unattended, chargingOnlySetting = true, isDeviceCharging = false, isChapterDownloaded = false))
+        assertFalse(isTaskWaitingForCharger(explicit, chargingOnlySetting = true, isDeviceCharging = false, isChapterDownloaded = true))
+        assertFalse(isTaskWaitingForCharger(plainDownload, chargingOnlySetting = true, isDeviceCharging = false, isChapterDownloaded = true))
+        assertFalse(isTaskWaitingForCharger(unattended.copy(state = "PAUSED"), chargingOnlySetting = true, isDeviceCharging = false, isChapterDownloaded = true))
+        assertFalse(isTaskWaitingForCharger(unattended.copy(state = "TRANSLATING"), chargingOnlySetting = true, isDeviceCharging = false, isChapterDownloaded = true))
+    }
+
+    @Test fun queueEvaluatorSkipsBlockedTasksAndRunsEligibleChapters() {
+        val chNet = Chapter("net", "book", "site", 1.0, "en")
+        val chCharge = Chapter("charge", "book", "site", 2.0, "ja")
+        val chReady = Chapter("ready", "book", "site", 3.0, "en")
+        val chPaused = Chapter("paused", "book", "site", 4.0, "en")
+        val tasks = listOf(
+            DownloadTask(chNet, translate = true, state = "QUEUED", immediate = true),
+            DownloadTask(chCharge, translate = true, progress = 0.5f, state = "QUEUED", immediate = false),
+            DownloadTask(chReady, translate = true, progress = 0.5f, state = "QUEUED", immediate = true),
+            DownloadTask(chPaused, translate = true, progress = 0.5f, state = "PAUSED", immediate = true)
+        )
+        val downloadedKeys = setOf(chCharge.key, chReady.key, chPaused.key)
+
+        // Offline + off-charger: skips chNet (network) & chCharge (charger), runs chReady immediately!
+        val eval = evaluateQueueTasks(
+            tasks = tasks,
+            isDownloaded = { it.key in downloadedKeys },
+            isOnline = false,
+            chargingOnlySetting = true,
+            isDeviceCharging = false
+        )
+        assertEquals(chReady.key, eval.nextRunnable?.key)
+        assertTrue(eval.hasImmediateRunnable)
+        assertTrue(eval.hasNetworkBlocked)
+        assertTrue(eval.hasChargingBlocked)
+
+        // Deferring chReady leaves only blocked tasks (no runnable work right now).
+        val evalDeferred = evaluateQueueTasks(
+            tasks = tasks,
+            deferredKeys = setOf(chReady.key),
+            isDownloaded = { it.key in downloadedKeys },
+            isOnline = false,
+            chargingOnlySetting = true,
+            isDeviceCharging = false
+        )
+        assertNull(evalDeferred.nextRunnable)
+        assertFalse(evalDeferred.hasImmediateRunnable)
+        assertTrue(evalDeferred.hasNetworkBlocked)
+        assertTrue(evalDeferred.hasChargingBlocked)
+
+        // Plugging charger in makes chCharge runnable even while offline!
+        val evalOnCharger = evaluateQueueTasks(
+            tasks = tasks,
+            deferredKeys = setOf(chReady.key),
+            isDownloaded = { it.key in downloadedKeys },
+            isOnline = false,
+            chargingOnlySetting = true,
+            isDeviceCharging = true
+        )
+        assertEquals(chCharge.key, evalOnCharger.nextRunnable?.key)
+        assertFalse(evalOnCharger.hasChargingBlocked)
+        assertTrue(evalOnCharger.hasNetworkBlocked)
+    }
+
+    @Test fun autoOcrGateAllowsOnlySupportedNonRussianLanguagesWhenModelsInstalled() {
+        assertTrue(shouldRunAutoOcr("en", modelsReady = true))
+        assertTrue(shouldRunAutoOcr("en-US", modelsReady = true))
+        assertTrue(shouldRunAutoOcr("ja", modelsReady = true))
+        assertTrue(shouldRunAutoOcr("ko", modelsReady = true))
+        assertTrue(shouldRunAutoOcr("zh-CN", modelsReady = true))
+        assertFalse(shouldRunAutoOcr("ru", modelsReady = true))
+        assertFalse(shouldRunAutoOcr("RU-ru", modelsReady = true))
+        assertFalse(shouldRunAutoOcr("fr", modelsReady = true))
+        assertFalse(shouldRunAutoOcr("en", modelsReady = false))
+        assertFalse(shouldRunAutoOcr("ja", modelsReady = false))
+    }
+
     // Одна страница PDF с таблицей xref. Здесь проверяется копирование потока SAF.
     // Открытие дескриптора PdfRenderer проверяется на Android.
     private fun onePagePdf(): ByteArray {

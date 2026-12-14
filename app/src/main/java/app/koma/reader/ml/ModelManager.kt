@@ -24,6 +24,12 @@ class ModelNotInstalledException(
     val sizeBytes: Long
 ) : IOException("Модель «$modelName» ещё не скачана")
 
+interface ModelDownloadListener {
+    fun onDownloadStarted(modelName: String, downloadedBytes: Long, totalBytes: Long)
+    fun onDownloadProgress(modelName: String, downloadedBytes: Long, totalBytes: Long)
+    fun onDownloadFinished(anyActive: Boolean, completedName: String?, error: String?)
+}
+
 class ModelManager internal constructor(private val root: File, client: OkHttpClient) {
     constructor(context: Context, client: OkHttpClient) : this(File(context.filesDir, "models"), client)
     private val http = client.newBuilder()
@@ -35,6 +41,10 @@ class ModelManager internal constructor(private val root: File, client: OkHttpCl
     private val jobs = mutableMapOf<String, Job>()
     private val transfer = Mutex()
     private val pruning = AtomicBoolean(false)
+
+    /** Optional hook invoked before deleting a model directory (e.g. unload warm native LLM under Stages.exclusive). */
+    @Volatile var onBeforeDelete: (suspend (String) -> Unit)? = null
+    @Volatile var downloadListener: ModelDownloadListener? = null
     val specs = manifest.values.map { it.spec }
     val translatorSpecs = specs.filter { it.isTranslator }
     val ocrSpecs = specs.filter { !it.isTranslator }
@@ -103,10 +113,23 @@ class ModelManager internal constructor(private val root: File, client: OkHttpCl
     }
 
     @Synchronized
+    private fun hasOtherActiveDownloadsLocked(excludeId: String? = null): Boolean =
+        jobs.any { (k, j) -> k != excludeId && !j.isCompleted }
+
+    @Synchronized
+    fun pauseAll() {
+        jobs.values.forEach { it.cancel() }
+    }
+
+    @Synchronized
     private fun start(bundle: Bundle): Job {
         val id = bundle.spec.id
         jobs[id]?.takeIf { !it.isCompleted }?.let { return it }
-        update(id, states.value.getValue(id).copy(running = true, error = null))
+        val initial = bundle.status()
+        update(id, initial.copy(running = true, error = null))
+        runCatching {
+            downloadListener?.onDownloadStarted(bundle.spec.name, initial.downloaded, bundle.spec.bytes)
+        }
         val job = scope.launch {
             var error: String? = null
             try {
@@ -117,7 +140,7 @@ class ModelManager internal constructor(private val root: File, client: OkHttpCl
                     check(folder.usableSpace >= required) { "Не хватает места для ${bundle.spec.name}" }
                     for (entry in bundle.files) {
                         val dest = bundle.path(entry)
-                        if (dest.length() != entry.bytes) fetch(bundle, entry, dest)
+                        if (dest.length() != entry.bytes) fetchWithRetry(bundle, entry, dest)
                     }
                 }
             } catch (e: CancellationException) {
@@ -125,14 +148,30 @@ class ModelManager internal constructor(private val root: File, client: OkHttpCl
             } catch (e: Exception) {
                 if (isActive) error = e.message ?: "Ошибка загрузки модели"
             } finally {
-                update(id, bundle.status().copy(error = error))
+                val finalState = bundle.status().copy(error = error)
+                update(id, finalState)
+                val anyActive = synchronized(this@ModelManager) { hasOtherActiveDownloadsLocked(excludeId = id) }
+                val completedName = if (finalState.installed && error == null) bundle.spec.name else null
+                runCatching {
+                    downloadListener?.onDownloadFinished(anyActive, completedName, error)
+                }
             }
         }
         jobs[id] = job
         // A tap may cancel the launch before its first instruction, skipping its finally block.
         job.invokeOnCompletion { cause ->
-            if (cause is CancellationException) synchronized(this) {
-                if (jobs[id] === job && states.value.getValue(id).running) update(id, bundle.status())
+            if (cause is CancellationException) {
+                val shouldNotifyIdle = synchronized(this) {
+                    if (jobs[id] === job && states.value.getValue(id).running) {
+                        update(id, bundle.status())
+                        !hasOtherActiveDownloadsLocked(excludeId = id)
+                    } else {
+                        false
+                    }
+                }
+                if (shouldNotifyIdle) {
+                    runCatching { downloadListener?.onDownloadFinished(false, null, null) }
+                }
             }
         }
         return job
@@ -149,6 +188,13 @@ class ModelManager internal constructor(private val root: File, client: OkHttpCl
         val bundle = manifest.getValue(id)
         jobs[id] = scope.launch {
             previous?.cancelAndJoin()
+            try {
+                onBeforeDelete?.invoke(id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                runCatching { Log.w(TAG, "onBeforeDelete failed for $id: ${t.message}") }
+            }
             val deleted = directory(id).deleteRecursively()
             update(id, bundle.status().copy(error = if (deleted) null else "Не удалось удалить модель"))
         }
@@ -178,6 +224,24 @@ class ModelManager internal constructor(private val root: File, client: OkHttpCl
         val result = states.value.getValue(id)
         if (!result.installed) throw IOException(result.error ?: "Загрузка модели приостановлена")
         return directory(id)
+    }
+
+    private suspend fun fetchWithRetry(bundle: Bundle, entry: ModelFile, dest: File) {
+        var attempt = 0
+        while (true) {
+            try {
+                fetch(bundle, entry, dest)
+                return
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IOException) {
+                val msg = e.message.orEmpty()
+                val nonRetryable = msg.startsWith("SHA-256") || msg.startsWith("HTTP 4")
+                attempt++
+                if (nonRetryable || attempt >= 3) throw e
+                delay(attempt * 2_000L)
+            }
+        }
     }
 
     private suspend fun fetch(bundle: Bundle, entry: ModelFile, dest: File) {
@@ -218,7 +282,15 @@ class ModelManager internal constructor(private val root: File, client: OkHttpCl
                                     check(received <= entry.bytes) { "Размер модели не совпадает" }
                                     output.write(buf, 0, count)
                                     if (received - notified >= 1_048_576) {
-                                        update(bundle.spec.id, ModelState(baseline + received, running = true))
+                                        val totalDownloaded = baseline + received
+                                        update(bundle.spec.id, ModelState(totalDownloaded, running = true))
+                                        runCatching {
+                                            downloadListener?.onDownloadProgress(
+                                                bundle.spec.name,
+                                                totalDownloaded,
+                                                bundle.spec.bytes
+                                            )
+                                        }
                                         notified = received
                                     }
                                 }

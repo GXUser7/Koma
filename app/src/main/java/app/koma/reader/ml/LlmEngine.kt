@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.content.Context
 import android.os.Build
 import android.os.Debug
+import android.os.Process
 import android.util.Log
 import com.google.ai.edge.litertlm.Backend
 import com.google.ai.edge.litertlm.Content
@@ -28,6 +29,30 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToLong
 
+enum class PowerMode {
+    FOREGROUND,
+    BACKGROUND_ECO
+}
+
+class MemoryPressureException(
+    message: String = "Недостаточно памяти для перевода"
+) : java.io.IOException(message)
+
+internal inline fun <R> withThreadPriorityForMode(mode: PowerMode, block: () -> R): R {
+    if (mode != PowerMode.BACKGROUND_ECO) return block()
+    val prev = runCatching { Process.getThreadPriority(Process.myTid()) }.getOrNull()
+    if (prev != null) {
+        runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND) }
+    }
+    return try {
+        block()
+    } finally {
+        if (prev != null) {
+            runCatching { Process.setThreadPriority(prev) }
+        }
+    }
+}
+
 enum class EnginePhase {
     LOADING_MODEL,
     PREPARING_PREFIX,
@@ -40,6 +65,7 @@ typealias EngineProgressListener = (phase: EnginePhase, tokensGenerated: Int) ->
 enum class BackendKind {
     LLAMA_CPU,
     LLAMA_OPENCL,
+    LLAMA_VULKAN,
     LITERT_NPU,
     LITERT_GPU,
     LITERT_CPU
@@ -102,6 +128,9 @@ interface LlmEngine : AutoCloseable {
 
     /** Release optional transient caches (e.g. cloned prefix Conversation KV buffers) without unloading weights. */
     fun trimTransientMemory() {}
+
+    /** Dynamically adjust execution threads / OS thread priority for foreground vs background eco mode. */
+    fun setPowerMode(mode: PowerMode) {}
 
     override fun close() = unload()
 }
@@ -269,6 +298,7 @@ internal object LlamaNative {
     ): ByteArray
 
     external fun nativeCancel(handle: Long)
+    external fun nativeSetThreads(handle: Long, nThreads: Int, nThreadsBatch: Int)
     external fun nativeClose(handle: Long)
     external fun nativeActiveBackend(handle: Long): Int
     external fun nativeHasOpenCl(): Boolean
@@ -288,7 +318,27 @@ class LlamaEngine(
     @Volatile private var currentPreferGpu: Boolean = true
     @Volatile private var currentAllowRepack: Boolean = repackOverride ?: false
     @Volatile private var backendKind: BackendKind = BackendKind.LLAMA_CPU
+    @Volatile private var powerMode: PowerMode = PowerMode.FOREGROUND
     private var cachedPrefix: String? = null
+
+    private fun computeThreadCounts(mode: PowerMode): Pair<Int, Int> {
+        val optimal = LlmEngineFactory.detectPerfCoreCount()
+        return if (mode == PowerMode.BACKGROUND_ECO) {
+            val eco = maxOf(2, optimal / 2).coerceAtMost(3)
+            eco to eco
+        } else {
+            optimal to optimal
+        }
+    }
+
+    override fun setPowerMode(mode: PowerMode) {
+        powerMode = mode
+        val h = handle
+        if (h != 0L) {
+            val (t, tb) = computeThreadCounts(mode)
+            runCatching { LlamaNative.nativeSetThreads(h, t, tb) }
+        }
+    }
 
     override val activeBackend: BackendKind
         get() = backendKind
@@ -344,7 +394,14 @@ class LlamaEngine(
             onProgress?.invoke(EnginePhase.LOADING_MODEL, 0)
             unloadLocked(releaseGuard = false)
             val availBeforeMb = LlmEngineFactory.detectAvailRamBytes(appContext) / (1024L * 1024L)
-            val h = LlamaNative.nativeOpen(modelPath.encodeToByteArray(), nCtx, preferGpu, allowRepack)
+            val h = try {
+                withThreadPriorityForMode(powerMode) {
+                    LlamaNative.nativeOpen(modelPath.encodeToByteArray(), nCtx, preferGpu, allowRepack)
+                }
+            } catch (t: Throwable) {
+                ActiveNativeEngineGuard.release(this)
+                throw t
+            }
             if (Thread.currentThread().isInterrupted) {
                 if (h != 0L) LlamaNative.nativeClose(h)
                 ActiveNativeEngineGuard.release(this)
@@ -360,7 +417,12 @@ class LlamaEngine(
             currentPreferGpu = preferGpu
             currentAllowRepack = allowRepack
             cachedPrefix = null
+            if (powerMode == PowerMode.BACKGROUND_ECO) {
+                val (t, tb) = computeThreadCounts(powerMode)
+                runCatching { LlamaNative.nativeSetThreads(h, t, tb) }
+            }
             backendKind = when (LlamaNative.nativeActiveBackend(h)) {
+                2 -> BackendKind.LLAMA_VULKAN
                 1 -> BackendKind.LLAMA_OPENCL
                 else -> BackendKind.LLAMA_CPU
             }
@@ -385,8 +447,21 @@ class LlamaEngine(
                 return LlamaNative.nativePreparePrefix(h, ByteArray(0))
             }
             if (cachedPrefix == prefixText) return true
+            cancelled.set(false)
             onProgress?.invoke(EnginePhase.PREPARING_PREFIX, 0)
-            val ok = LlamaNative.nativePreparePrefix(h, prefixText.encodeToByteArray())
+            val ok = try {
+                withThreadPriorityForMode(powerMode) {
+                    LlamaNative.nativePreparePrefix(h, prefixText.encodeToByteArray())
+                }
+            } catch (e: IllegalStateException) {
+                if (cancelled.get() || Thread.currentThread().isInterrupted || e.message == "Translation cancelled") {
+                    throw CancellationException("Translation cancelled")
+                }
+                throw e
+            }
+            if (cancelled.get() || Thread.currentThread().isInterrupted) {
+                throw CancellationException("Translation cancelled")
+            }
             cachedPrefix = if (ok) prefixText else null
             return ok
         }
@@ -413,24 +488,26 @@ class LlamaEngine(
         }
         val statsOut = LongArray(7)
         val outBytes = try {
-            LlamaNative.nativeGenerate(
-                handle = h,
-                thread = Thread.currentThread(),
-                prompt = dynamicPrompt.encodeToByteArray(),
-                grammar = grammar?.takeIf { it.isNotEmpty() }?.encodeToByteArray(),
-                temp = sampling.temp,
-                minP = sampling.minP,
-                topP = sampling.topP,
-                topK = sampling.topK,
-                repeatPenalty = sampling.repeatPenalty,
-                repeatLastN = sampling.repeatLastN,
-                presencePenalty = sampling.presencePenalty,
-                frequencyPenalty = sampling.frequencyPenalty,
-                seed = sampling.seed,
-                maxTokens = sampling.maxTokens,
-                statsOut = statsOut,
-                progressCallback = nativeProgress
-            )
+            withThreadPriorityForMode(powerMode) {
+                LlamaNative.nativeGenerate(
+                    handle = h,
+                    thread = Thread.currentThread(),
+                    prompt = dynamicPrompt.encodeToByteArray(),
+                    grammar = grammar?.takeIf { it.isNotEmpty() }?.encodeToByteArray(),
+                    temp = sampling.temp,
+                    minP = sampling.minP,
+                    topP = sampling.topP,
+                    topK = sampling.topK,
+                    repeatPenalty = sampling.repeatPenalty,
+                    repeatLastN = sampling.repeatLastN,
+                    presencePenalty = sampling.presencePenalty,
+                    frequencyPenalty = sampling.frequencyPenalty,
+                    seed = sampling.seed,
+                    maxTokens = sampling.maxTokens,
+                    statsOut = statsOut,
+                    progressCallback = nativeProgress
+                )
+            }
         } catch (e: IllegalStateException) {
             if (cancelled.get() || Thread.currentThread().isInterrupted || e.message == "Translation cancelled") {
                 throw CancellationException("Translation cancelled")
@@ -488,16 +565,16 @@ class LlamaEngine(
 
     companion object {
         private const val TAG = "KomaLlm"
-        // Models >= 3.0 GiB (e.g. Gemma 4 E4B 3.41 GiB) prefill in ~0.3s on GPU, whereas resident prefix cloning
-        // keeps 2 live GPU Conversations simultaneously (+1.6-2.0 GB extra Graphics RAM).
-        private const val PREFIX_CLONE_MAX_MODEL_BYTES = 3_000_000_000L
-        private const val PREFIX_CLONE_MIN_AVAIL_RAM_BYTES = 5_500_000_000L
-        private const val PREFIX_CLONE_KEEP_AVAIL_RAM_BYTES = 3_500_000_000L
     }
 }
 
 @OptIn(ExperimentalApi::class)
 class LiteRtEngine(context: Context? = null) : LlmEngine {
+    private class DeferredCloseHandle {
+        val finishLatch = CountDownLatch(1)
+        val pendingEngine = AtomicReference<Engine?>(null)
+    }
+
     private val instanceId = ActiveNativeEngineGuard.nextInstanceId()
     private val appContext = context?.applicationContext
     // Lock hierarchy: always acquire runLock before lock; cancel() acquires neither so cancellation is instant.
@@ -511,11 +588,17 @@ class LiteRtEngine(context: Context? = null) : LlmEngine {
     @Volatile private var currentPreferGpu: Boolean = true
     @Volatile private var backendKind: BackendKind = BackendKind.LITERT_CPU
     @Volatile private var prefixCloningSupported: Boolean = true
+    @Volatile private var powerMode: PowerMode = PowerMode.FOREGROUND
+    @Volatile private var danglingClose: DeferredCloseHandle? = null
 
     private var cachedPrefixText: String? = null
     private var prefixConversation: Conversation? = null
     private var prefixSampling: SamplingConfig = SamplingConfig()
     @Volatile private var activeConversation: Conversation? = null
+
+    override fun setPowerMode(mode: PowerMode) {
+        powerMode = mode
+    }
 
     override val activeBackend: BackendKind
         get() = backendKind
@@ -570,7 +653,9 @@ class LiteRtEngine(context: Context? = null) : LlmEngine {
                             cacheDir = cacheDir
                         )
                         candidateEngine = Engine(config)
-                        candidateEngine.initialize()
+                        withThreadPriorityForMode(powerMode) {
+                            candidateEngine.initialize()
+                        }
                         if (Thread.currentThread().isInterrupted) {
                             runCatching { candidateEngine.close() }
                             ActiveNativeEngineGuard.release(this)
@@ -637,14 +722,16 @@ class LiteRtEngine(context: Context? = null) : LlmEngine {
                 closePrefixLocked()
                 cachedPrefixText = trimmed
                 return try {
-                    val conv = eng.createConversation(
-                        makeConversationConfig(
-                            systemPrefix = trimmed,
-                            prefillOnInit = true,
-                            enableResponseFormat = true,
-                            sampling = prefixSampling
+                    val conv = withThreadPriorityForMode(powerMode) {
+                        eng.createConversation(
+                            makeConversationConfig(
+                                systemPrefix = trimmed,
+                                prefillOnInit = true,
+                                enableResponseFormat = true,
+                                sampling = prefixSampling
+                            )
                         )
-                    )
+                    }
                     prefixConversation = conv
                     true
                 } catch (t: Throwable) {
@@ -783,6 +870,17 @@ class LiteRtEngine(context: Context? = null) : LlmEngine {
     ): GenerationResult {
         val startNs = System.nanoTime()
         activeConversation = conv
+        val done = CountDownLatch(1)
+        val deferredClose = AtomicBoolean(false)
+        val convClosed = AtomicBoolean(false)
+        val closeHandle = DeferredCloseHandle()
+        fun closeConvOnce() {
+            if (convClosed.compareAndSet(false, true)) {
+                runCatching { conv.close() }
+            }
+        }
+        var asyncStarted = false
+        var nativeFinished = false
         try {
             if (cancelled.get() || Thread.currentThread().isInterrupted) {
                 throw CancellationException("Translation cancelled")
@@ -802,9 +900,9 @@ class LiteRtEngine(context: Context? = null) : LlmEngine {
             val textBuffer = StringBuilder(256)
             val streamedChunks = AtomicInteger(0)
             val errorRef = AtomicReference<Throwable?>(null)
-            val done = CountDownLatch(1)
             val callback = object : MessageCallback {
                 override fun onMessage(message: Message) {
+                    if (deferredClose.get()) return
                     val piece = message.contents.contents
                         .filterIsInstance<Content.Text>()
                         .joinToString("") { it.text }
@@ -819,35 +917,51 @@ class LiteRtEngine(context: Context? = null) : LlmEngine {
 
                 override fun onDone() {
                     done.countDown()
+                    if (deferredClose.get()) closeConvOnce()
+                    closeHandle.finishLatch.countDown()
+                    closeHandle.pendingEngine.getAndSet(null)?.let { runCatching { it.close() } }
                 }
 
                 override fun onError(throwable: Throwable) {
                     errorRef.compareAndSet(null, throwable)
                     done.countDown()
+                    if (deferredClose.get()) closeConvOnce()
+                    closeHandle.finishLatch.countDown()
+                    closeHandle.pendingEngine.getAndSet(null)?.let { runCatching { it.close() } }
                 }
             }
-            conv.sendMessageAsync(
-                text = dynamicPrompt,
-                callback = callback,
-                repetitionPenaltyConfig = repetition,
-                maxOutputToken = sampling.maxTokens,
-                thinkingConfig = ThinkingConfig(enableThinking = false),
-                responseFormat = responseFormat
-            )
-            // Close the pre-start race window if cancel() fired just before sendMessageAsync began.
-            if (cancelled.get()) {
-                runCatching { conv.cancelProcess() }
+            val completedInTime = withThreadPriorityForMode(powerMode) {
+                conv.sendMessageAsync(
+                    text = dynamicPrompt,
+                    callback = callback,
+                    repetitionPenaltyConfig = repetition,
+                    maxOutputToken = sampling.maxTokens,
+                    thinkingConfig = ThinkingConfig(enableThinking = false),
+                    responseFormat = responseFormat
+                )
+                asyncStarted = true
+                // Close the pre-start race window if cancel() fired just before sendMessageAsync began.
+                if (cancelled.get()) {
+                    runCatching { conv.cancelProcess() }
+                }
+                try {
+                    done.await(GENERATION_TIMEOUT_SEC, TimeUnit.SECONDS)
+                } catch (_: InterruptedException) {
+                    cancelled.set(true)
+                    runCatching { conv.cancelProcess() }
+                    // Wait briefly for native async callback to unwind before freeing Conversation handle.
+                    nativeFinished = runCatching { done.await(CANCEL_UNWIND_TIMEOUT_SEC, TimeUnit.SECONDS) }.getOrDefault(false)
+                    Thread.currentThread().interrupt()
+                    throw CancellationException("Translation cancelled")
+                }
             }
-            try {
-                done.await()
-            } catch (_: InterruptedException) {
+            if (!completedInTime) {
                 cancelled.set(true)
                 runCatching { conv.cancelProcess() }
-                // Wait briefly for native async callback to unwind before finally { conv.close() } frees handle.
-                runCatching { done.await(3, TimeUnit.SECONDS) }
-                Thread.currentThread().interrupt()
-                throw CancellationException("Translation cancelled")
+                nativeFinished = runCatching { done.await(CANCEL_UNWIND_TIMEOUT_SEC, TimeUnit.SECONDS) }.getOrDefault(false)
+                throw IllegalStateException("LiteRT-LM ($backendKind) превысил лимит времени (${GENERATION_TIMEOUT_SEC}с)")
             }
+            nativeFinished = true
             if (cancelled.get()) throw CancellationException("Translation cancelled")
             errorRef.get()?.let { throw it }
             val text = synchronized(textBuffer) { textBuffer.toString() }
@@ -888,7 +1002,20 @@ class LiteRtEngine(context: Context? = null) : LlmEngine {
             return GenerationResult(text, stats)
         } finally {
             if (activeConversation === conv) activeConversation = null
-            runCatching { conv.close() }
+            if (!asyncStarted || nativeFinished || done.count == 0L) {
+                closeConvOnce()
+            } else {
+                // Transfer Conversation close ownership to native callback so we never UAF while native runs.
+                // Re-check done.count AFTER publishing deferredClose (Dekker handoff prevents leaks).
+                danglingClose = closeHandle
+                deferredClose.set(true)
+                if (done.count == 0L) {
+                    closeConvOnce()
+                    if (danglingClose === closeHandle) danglingClose = null
+                } else {
+                    Log.w(TAG, "LiteRtEngine [$backendKind] cancel unwind exceeded ${CANCEL_UNWIND_TIMEOUT_SEC}s; deferring conv.close() to native callback")
+                }
+            }
         }
     }
 
@@ -924,14 +1051,28 @@ class LiteRtEngine(context: Context? = null) : LlmEngine {
         activeConversation = null
         closePrefixLocked()
         val prevName = currentPath?.let { File(it).name }
-        val hadEngine = engine != null
-        runCatching { engine?.close() }
+        val eng = engine
+        val dangling = danglingClose
+        danglingClose = null
         engine = null
         currentPath = null
         currentCtx = 0
         cachedPrefixText = null
         prefixCloningSupported = true
-        if (hadEngine) {
+        if (eng != null) {
+            if (dangling != null && dangling.finishLatch.count > 0L) {
+                runCatching { dangling.finishLatch.await(2, TimeUnit.SECONDS) }
+            }
+            if (dangling != null && dangling.finishLatch.count > 0L) {
+                dangling.pendingEngine.set(eng)
+                if (dangling.finishLatch.count == 0L) {
+                    dangling.pendingEngine.getAndSet(null)?.let { runCatching { it.close() } }
+                } else {
+                    Log.w(TAG, "[ENGINE_UNLOAD #$instanceId] Deferring LiteRT engine.close() for $prevName until native callback unwinds")
+                }
+            } else {
+                runCatching { eng.close() }
+            }
             val availMb = LlmEngineFactory.detectAvailRamBytes(appContext) / (1024L * 1024L)
             Log.i(TAG, "[ENGINE_UNLOAD #$instanceId] LiteRtEngine unloaded $prevName (avail=${availMb}MB, nativeHeap=${LlmEngineFactory.nativeHeapMb()}MB)")
         }
@@ -1018,6 +1159,8 @@ class LiteRtEngine(context: Context? = null) : LlmEngine {
 
     companion object {
         private const val TAG = "KomaLlm"
+        private const val GENERATION_TIMEOUT_SEC = 120L
+        private const val CANCEL_UNWIND_TIMEOUT_SEC = 3L
         // Models >= 3.0 GiB (e.g. Gemma 4 E4B 3.41 GiB) prefill in ~0.3s on GPU, whereas resident prefix cloning
         // keeps 2 live GPU Conversations simultaneously (+1.6-2.0 GB extra Graphics RAM).
         private const val PREFIX_CLONE_MAX_MODEL_BYTES = 3_000_000_000L

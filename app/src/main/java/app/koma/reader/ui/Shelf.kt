@@ -31,6 +31,10 @@ import app.koma.reader.storage.*
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.*
 
+import android.Manifest
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.lazy.grid.*
 import androidx.work.WorkManager
 import java.time.*
@@ -119,6 +123,13 @@ private fun Continue(item: LibraryItem) {
 fun Updates() {
     val model = vm
     val ops = actions.current
+    val ctx = LocalContext.current
+    val notifPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    fun requestNotificationsIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 33 && !ctx.hasNotificationPermission()) {
+            notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
     val all by model.books.collectAsStateWithLifecycle()
     val books = all.associateBy { it.key }
     val feed by remember { model.dao.updates() }.collectAsStateWithLifecycle(emptyList())
@@ -166,7 +177,13 @@ fun Updates() {
                     when {
                         task != null -> TaskControl(task)
                         entry.downloaded -> Square(R.drawable.ic_play_arrow, "Читать", action = read)
-                        else -> Square(R.drawable.ic_download, "Скачать") { model.action { model.storage.enqueue(entry.chapter, book.autoRu) } }
+                        else -> Square(
+                            R.drawable.ic_download,
+                            if (book.autoRu && !entry.chapter.language.equals("ru", true)) "Скачать и перевести" else "Скачать"
+                        ) {
+                            if (book.autoRu && !entry.chapter.language.equals("ru", true)) requestNotificationsIfNeeded()
+                            model.action { model.storage.enqueue(entry.chapter, translate = book.autoRu, now = true) }
+                        }
                     }
                 }
             }
@@ -176,10 +193,15 @@ fun Updates() {
 
 @Composable
 fun TaskStatus(task: DownloadTask) {
+    val model = vm
+    val prefs by model.settings.collectAsStateWithLifecycle()
+    val waitingForCharger = remember(task, prefs.charging) {
+        model.storage.isTaskWaitingForCharger(task)
+    }
     when (task.state) {
         "ERROR" -> Text(task.error ?: "Ошибка", color = C.error, style = MaterialTheme.typography.bodySmall, maxLines = 3)
         "PAUSED" -> Meta("На паузе")
-        "QUEUED" -> Meta(if (!task.immediate && task.progress >= .5f && task.translate && vm.settings.value.charging) "В очереди · на зарядке" else "В очереди")
+        "QUEUED" -> Meta(if (waitingForCharger) "Ждёт зарядку" else "В очереди")
         else -> {
             Meta(meta(if (task.state == "TRANSLATING") "Перевод RU" else "Скачивание", "${(100 * task.progress).toInt()}%"))
             LinearWavyProgressIndicator(progress = { task.progress }, modifier = Modifier.fillMaxWidth().padding(top = 4.dp))
@@ -190,9 +212,22 @@ fun TaskStatus(task: DownloadTask) {
 @Composable
 fun TaskControl(task: DownloadTask) {
     val model = vm
+    val ctx = LocalContext.current
+    val notifPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    fun requestNotificationsIfNeeded() {
+        if (task.translate && Build.VERSION.SDK_INT >= 33 && !ctx.hasNotificationPermission()) {
+            notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
     when (task.state) {
-        "ERROR" -> Link("Повторить", R.drawable.ic_refresh) { model.action { model.storage.now(task) } }
-        "QUEUED", "PAUSED" -> Link("Сейчас", R.drawable.ic_play_arrow) { model.action { model.storage.now(task) } }
+        "ERROR" -> Link("Повторить", R.drawable.ic_refresh) {
+            requestNotificationsIfNeeded()
+            model.action { model.storage.now(task) }
+        }
+        "QUEUED", "PAUSED" -> Link("Сейчас", R.drawable.ic_play_arrow) {
+            requestNotificationsIfNeeded()
+            model.action { model.storage.now(task) }
+        }
         else -> Square(R.drawable.ic_pause, "Пауза") { model.action { model.storage.pause(task) } }
     }
 }

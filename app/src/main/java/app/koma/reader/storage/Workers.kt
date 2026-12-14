@@ -6,9 +6,15 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.BatteryManager
 import android.os.Build
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
@@ -17,16 +23,21 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.ForegroundInfo
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OutOfQuotaPolicy
 import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
-import androidx.work.workDataOf
 import app.koma.reader.core.Chapter
 import app.koma.reader.core.Manga
+import app.koma.reader.ml.MemoryPressureException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -36,18 +47,140 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
 
 const val CHECK_NOW = "chapters-now"
+const val QUEUE_WORK = "koma-translation-queue"
+private const val QUEUE_NETWORK_KICK = "koma-translation-queue-network"
+private const val QUEUE_CHARGING_KICK = "koma-translation-queue-charging"
 private const val PERIODIC = "chapter-updates"
 private const val UPDATES = "updates"
 private const val DOWNLOADS = "downloads"
 private const val GROUP = "app.koma.reader.new"
-private const val CHAPTER_KEY = "chapter-key"
-private const val JOB_ID = "job-id"
-private const val TRANSLATE = "translate"
-private const val DOWNLOAD_AND_TRANSLATE = "download-and-translate"
+// Odd notification ID: never collides with ReaderBackgroundService's even NOTIF_ID (10420).
+private const val QUEUE_NOTIF_ID = 10421
+private const val TAG = "KomaQueueWorker"
+
+internal enum class QueueDecision {
+    RUN_NOW,
+    WAIT_NETWORK,
+    WAIT_CHARGER,
+    SKIP
+}
+
+internal data class QueueEvaluation(
+    val nextRunnable: DownloadTask?,
+    val hasImmediateRunnable: Boolean,
+    val hasNetworkBlocked: Boolean,
+    val hasChargingBlocked: Boolean
+)
+
+internal fun isTaskWaitingForCharger(
+    task: DownloadTask,
+    chargingOnlySetting: Boolean,
+    isDeviceCharging: Boolean,
+    isChapterDownloaded: Boolean
+): Boolean =
+    task.state == "QUEUED" &&
+        task.translate &&
+        !task.immediate &&
+        chargingOnlySetting &&
+        !isDeviceCharging &&
+        isChapterDownloaded
+
+internal fun shouldRunAutoOcr(language: String, modelsReady: Boolean): Boolean {
+    val lang = language.lowercase().substringBefore('-')
+    return lang != "ru" && lang in setOf("en", "ko", "zh", "ja") && modelsReady
+}
+
+internal fun classifyQueueTask(
+    task: DownloadTask,
+    isDownloaded: Boolean,
+    isOnline: Boolean,
+    chargingOnlySetting: Boolean,
+    isDeviceCharging: Boolean
+): QueueDecision {
+    if (task.state == "PAUSED" || task.state == "ERROR") return QueueDecision.SKIP
+    if (!isDownloaded) {
+        return if (isOnline) QueueDecision.RUN_NOW else QueueDecision.WAIT_NETWORK
+    }
+    if (task.translate && isTaskWaitingForCharger(
+            task = task.copy(state = "QUEUED"),
+            chargingOnlySetting = chargingOnlySetting,
+            isDeviceCharging = isDeviceCharging,
+            isChapterDownloaded = true
+        )
+    ) {
+        return QueueDecision.WAIT_CHARGER
+    }
+    return QueueDecision.RUN_NOW
+}
+
+internal fun evaluateQueueTasks(
+    tasks: List<DownloadTask>,
+    deferredKeys: Set<String> = emptySet(),
+    isDownloaded: (DownloadTask) -> Boolean,
+    isOnline: Boolean,
+    chargingOnlySetting: Boolean,
+    isDeviceCharging: Boolean
+): QueueEvaluation {
+    var next: DownloadTask? = null
+    var hasImmediate = false
+    var hasNetworkBlocked = false
+    var hasChargingBlocked = false
+    for (task in tasks) {
+        if (task.key in deferredKeys) continue
+        when (classifyQueueTask(task, isDownloaded(task), isOnline, chargingOnlySetting, isDeviceCharging)) {
+            QueueDecision.RUN_NOW -> {
+                if (next == null) next = task
+                if (task.immediate) hasImmediate = true
+            }
+            QueueDecision.WAIT_NETWORK -> hasNetworkBlocked = true
+            QueueDecision.WAIT_CHARGER -> hasChargingBlocked = true
+            QueueDecision.SKIP -> Unit
+        }
+    }
+    return QueueEvaluation(next, hasImmediate, hasNetworkBlocked, hasChargingBlocked)
+}
+
+internal fun reconcileTaskStates(
+    tasks: List<DownloadTask>,
+    queueWorkerRunning: Boolean
+): List<DownloadTask> {
+    if (queueWorkerRunning) return tasks
+    return tasks.map { task ->
+        if (task.state == "DOWNLOADING" || task.state == "TRANSLATING") {
+            task.copy(state = "QUEUED", error = null)
+        } else {
+            task
+        }
+    }
+}
+
+internal fun isDeviceCharging(context: Context): Boolean {
+    val bm = context.getSystemService(BatteryManager::class.java)
+    if (bm != null) return bm.isCharging
+    val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+    val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+    return status == BatteryManager.BATTERY_STATUS_CHARGING ||
+        status == BatteryManager.BATTERY_STATUS_FULL
+}
+
+internal fun isNetworkConnected(context: Context): Boolean {
+    val cm = context.getSystemService(ConnectivityManager::class.java) ?: return true
+    val network = cm.activeNetwork ?: return false
+    val caps = cm.getNetworkCapabilities(network) ?: return false
+    return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+}
 
 internal class ChapterJobs(private val app: Context, private val dao: KomaDao) {
+    private enum class RunnerState { IDLE, DRAINING, TEARING_DOWN }
+
     private val manager get() = WorkManager.getInstance(app)
     private val writes = Mutex()
+
+    private var runnerState = RunnerState.IDLE
+    private var teardownKickScheduled = false
+    private var activeTaskKey: String? = null
+    private var activeTaskRequest: String? = null
+    private var activeTaskJob: Job? = null
 
     fun schedule(hours: Int, wifiOnly: Boolean) {
         require(hours in setOf(6, 12, 24))
@@ -65,59 +198,182 @@ internal class ChapterJobs(private val app: Context, private val dao: KomaDao) {
         manager.enqueueUniqueWork(CHECK_NOW, ExistingWorkPolicy.KEEP, request)
     }
 
-    private fun translation(task: DownloadTask, chargingOnly: Boolean) =
-        OneTimeWorkRequestBuilder<DownloadAndTranslateWorker>()
-            .setId(UUID.fromString(task.request))
-            .setConstraints(Constraints.Builder().setRequiresCharging(chargingOnly).build())
-            .setInputData(workDataOf(CHAPTER_KEY to task.key, JOB_ID to task.request, TRANSLATE to true))
-            .build()
+    private fun buildQueueRequest(expedited: Boolean) =
+        OneTimeWorkRequestBuilder<DownloadAndTranslateWorker>().apply {
+            if (expedited) {
+                setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+            }
+        }.build()
 
-    suspend fun chargingChanged(chargingOnly: Boolean) = writes.withLock {
-        for (task in dao.tasks().first()) {
-            if (task.translate && !task.immediate && task.state != "PAUSED" && task.state != "ERROR") {
-                runCatching { manager.updateWork(translation(task, chargingOnly)) }
+    private fun kickLocked(expedited: Boolean) {
+        when (runnerState) {
+            RunnerState.DRAINING -> {
+                // Active worker loop will pick up the newly inserted/updated DB row before exiting.
+                manager.enqueueUniqueWork(QUEUE_WORK, ExistingWorkPolicy.KEEP, buildQueueRequest(expedited))
+            }
+            RunnerState.TEARING_DOWN -> {
+                // Active worker already exited its drain loop and is synchronously unloading the LLM;
+                // chain a single follow-up worker so the new task can NEVER be stranded.
+                if (!teardownKickScheduled) {
+                    teardownKickScheduled = true
+                    manager.enqueueUniqueWork(QUEUE_WORK, ExistingWorkPolicy.APPEND_OR_REPLACE, buildQueueRequest(expedited))
+                }
+            }
+            RunnerState.IDLE -> {
+                manager.enqueueUniqueWork(QUEUE_WORK, ExistingWorkPolicy.KEEP, buildQueueRequest(expedited))
             }
         }
     }
 
-    suspend fun start(task: DownloadTask, requiresNetwork: Boolean, chargingOnly: Boolean) = writes.withLock {
-        val job = task.copy(request = UUID.randomUUID().toString())
-        val name = "download-" + job.key
-        dao.putTask(job)
-        // Only split download -> translate into two WorkManager steps when translation must wait for charger.
-        // Otherwise run both in ONE continuous Foreground Service so Android 12–16 never rejects FGS restart in background!
-        if (requiresNetwork && job.translate && !chargingOnly) {
-            val combined = OneTimeWorkRequestBuilder<DownloadAndTranslateWorker>()
-                .setId(UUID.fromString(job.request))
-                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
-                .setInputData(
-                    workDataOf(
-                        CHAPTER_KEY to job.key,
-                        JOB_ID to job.request,
-                        DOWNLOAD_AND_TRANSLATE to true
-                    )
-                )
-                .build()
-            manager.enqueueUniqueWork(name, ExistingWorkPolicy.REPLACE, combined)
-        } else if (requiresNetwork) {
-            val download = OneTimeWorkRequestBuilder<DownloadAndTranslateWorker>()
-                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
-                .setInputData(workDataOf(CHAPTER_KEY to job.key, JOB_ID to job.request))
-                .build()
-            val chain = manager.beginUniqueWork(name, ExistingWorkPolicy.REPLACE, download)
-            if (job.translate) chain.then(translation(job, chargingOnly)).enqueue() else chain.enqueue()
-        } else {
-            manager.enqueueUniqueWork(name, ExistingWorkPolicy.REPLACE, translation(job, chargingOnly))
-        }
-        Unit
+    private fun scheduleNetworkWake() {
+        val request = OneTimeWorkRequestBuilder<QueueWakeWorker>()
+            .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+            .build()
+        manager.enqueueUniqueWork(QUEUE_NETWORK_KICK, ExistingWorkPolicy.REPLACE, request)
     }
 
-    suspend fun stop(task: DownloadTask, pause: Boolean) = writes.withLock {
+    private fun cancelNetworkWake() {
+        runCatching { manager.cancelUniqueWork(QUEUE_NETWORK_KICK) }
+    }
+
+    private fun scheduleChargingWake() {
+        val request = OneTimeWorkRequestBuilder<QueueWakeWorker>()
+            .setConstraints(Constraints.Builder().setRequiresCharging(true).build())
+            .build()
+        manager.enqueueUniqueWork(QUEUE_CHARGING_KICK, ExistingWorkPolicy.REPLACE, request)
+    }
+
+    private fun cancelChargingWake() {
+        runCatching { manager.cancelUniqueWork(QUEUE_CHARGING_KICK) }
+    }
+
+    private fun evaluate(storage: Storage, tasks: List<DownloadTask>, deferredKeys: Set<String> = emptySet()) =
+        evaluateQueueTasks(
+            tasks = tasks,
+            deferredKeys = deferredKeys,
+            isDownloaded = { storage.local.file(it.chapter) != null },
+            isOnline = isNetworkConnected(app),
+            chargingOnlySetting = storage.charging(),
+            isDeviceCharging = isDeviceCharging(app)
+        )
+
+    private fun updateWakeKickers(eval: QueueEvaluation) {
+        if (eval.hasNetworkBlocked) scheduleNetworkWake() else cancelNetworkWake()
+        if (eval.hasChargingBlocked) scheduleChargingWake() else cancelChargingWake()
+    }
+
+    suspend fun kick(storage: Storage, expedited: Boolean) = writes.withLock {
+        val eval = evaluate(storage, dao.taskList())
+        if (eval.nextRunnable != null) {
+            kickLocked(expedited = expedited || eval.hasImmediateRunnable)
+        }
+        updateWakeKickers(eval)
+    }
+
+    suspend fun chargingChanged(storage: Storage) = writes.withLock {
+        val eval = evaluate(storage, dao.taskList())
+        if (eval.nextRunnable != null) {
+            kickLocked(expedited = eval.hasImmediateRunnable)
+        }
+        updateWakeKickers(eval)
+    }
+
+    suspend fun start(task: DownloadTask, storage: Storage) = writes.withLock {
+        val job = task.copy(request = UUID.randomUUID().toString(), state = "QUEUED", error = null)
+        dao.putTask(job)
+        // If an older request for the exact same chapter was currently active, abort that single child task.
+        if (activeTaskKey == job.key) {
+            activeTaskJob?.cancel()
+        }
+        val eval = evaluate(storage, dao.taskList())
+        if (eval.nextRunnable != null) {
+            kickLocked(expedited = job.immediate || eval.hasImmediateRunnable)
+        }
+        updateWakeKickers(eval)
+    }
+
+    suspend fun stop(task: DownloadTask, pause: Boolean, storage: Storage) = writes.withLock {
         if (dao.task(task.key)?.request != task.request) return@withLock
         if (pause) dao.advance(task.key, task.request, "PAUSED", task.progress, null)
         else dao.removeTask(task.key, task.request)
-        manager.cancelUniqueWork("download-" + task.key)
-        Unit
+        // Cancel ONLY this single chapter's child job so other chapters in the draining queue keep going!
+        if (activeTaskKey == task.key && activeTaskRequest == task.request) {
+            activeTaskJob?.cancel()
+        }
+        // Also cancel any legacy per-chapter work from pre-upgrade installs.
+        runCatching { manager.cancelUniqueWork("download-" + task.key) }
+        val eval = evaluate(storage, dao.taskList())
+        updateWakeKickers(eval)
+    }
+
+    suspend fun reconcile(storage: Storage) = withContext(Dispatchers.IO) {
+        val infos = runCatching {
+            runInterruptible { manager.getWorkInfosForUniqueWork(QUEUE_WORK).get() }
+        }.getOrDefault(emptyList())
+        val workerRunning = infos.any { it.state == WorkInfo.State.RUNNING }
+        writes.withLock {
+            if (!workerRunning && runnerState == RunnerState.IDLE) {
+                dao.resetActiveTasks()
+            }
+            val tasks = dao.taskList()
+            // Retire any legacy per-chapter unique works from earlier versions so they never collide.
+            for (task in tasks) {
+                runCatching { manager.cancelUniqueWork("download-" + task.key) }
+            }
+            val eval = evaluate(storage, tasks)
+            if (eval.nextRunnable != null) {
+                kickLocked(expedited = eval.hasImmediateRunnable)
+            }
+            updateWakeKickers(eval)
+        }
+    }
+
+    suspend fun onWorkerStart() = writes.withLock {
+        runnerState = RunnerState.DRAINING
+        teardownKickScheduled = false
+    }
+
+    suspend fun pickNextTaskOrBeginTeardown(
+        storage: Storage,
+        deferredKeys: Set<String>
+    ): QueueEvaluation = writes.withLock {
+        val eval = evaluate(storage, dao.taskList(), deferredKeys)
+        if (eval.nextRunnable == null) {
+            runnerState = RunnerState.TEARING_DOWN
+            teardownKickScheduled = false
+        }
+        eval
+    }
+
+    suspend fun beginTeardown() = writes.withLock {
+        if (runnerState == RunnerState.DRAINING) {
+            runnerState = RunnerState.TEARING_DOWN
+            teardownKickScheduled = false
+        }
+    }
+
+    suspend fun registerActiveTask(key: String, request: String, job: Job) = writes.withLock {
+        activeTaskKey = key
+        activeTaskRequest = request
+        activeTaskJob = job
+    }
+
+    suspend fun clearActiveTask(key: String, request: String) = writes.withLock {
+        if (activeTaskKey == key && activeTaskRequest == request) {
+            activeTaskKey = null
+            activeTaskRequest = null
+            activeTaskJob = null
+        }
+    }
+
+    suspend fun onWorkerFinish(needsNetworkWake: Boolean, needsChargingWake: Boolean) = writes.withLock {
+        runnerState = RunnerState.IDLE
+        teardownKickScheduled = false
+        activeTaskKey = null
+        activeTaskRequest = null
+        activeTaskJob = null
+        if (needsNetworkWake) scheduleNetworkWake() else cancelNetworkWake()
+        if (needsChargingWake) scheduleChargingWake() else cancelChargingWake()
     }
 }
 
@@ -170,6 +426,23 @@ internal class ChapterNotifications(private val context: Context) {
         else ForegroundInfo(id, notification)
     }
 
+    fun readerNotification(
+        statusText: String,
+        title: String = "Koma · Перевод в фоне",
+        progressDone: Int = 0,
+        progressTotal: Int = 0
+    ): Notification {
+        manager.createNotificationChannel(NotificationChannel(DOWNLOADS, "Скачивание и перевод", NotificationManager.IMPORTANCE_LOW))
+        val indeterminate = progressTotal <= 0
+        val max = if (indeterminate) 0 else progressTotal
+        val current = if (indeterminate) 0 else progressDone.coerceIn(0, progressTotal)
+        return build(DOWNLOADS, android.R.drawable.stat_sys_download, title.ifBlank { "Koma · Перевод в фоне" })
+            .setOngoing(true)
+            .setContentText(statusText.ifBlank { "Перевод страниц в фоне" })
+            .setProgress(max, current, indeterminate)
+            .build()
+    }
+
     fun notifyFallback(id: Int, info: ForegroundInfo) {
         if (Build.VERSION.SDK_INT >= 33 &&
             context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
@@ -201,92 +474,261 @@ class ChapterUpdateWorker(app: Context, params: WorkerParameters) : CoroutineWor
     }
 }
 
+/**
+ * Lightweight constraint-triggered kicker (network returned or charger connected) that wakes
+ * the single draining queue worker without holding NetworkType.CONNECTED during offline translation.
+ */
+class QueueWakeWorker(app: Context, params: WorkerParameters) : CoroutineWorker(app, params) {
+    override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+        val storage = (applicationContext as StorageHost).storage
+        storage.kickQueue(expedited = false)
+        Result.success()
+    }
+}
+
 class DownloadAndTranslateWorker(app: Context, params: WorkerParameters) : CoroutineWorker(app, params) {
-    private val notifId get() = id.hashCode() or 1
+    private enum class TaskOutcome { COMPLETED, DEFER_CHARGING }
 
     override suspend fun getForegroundInfo(): ForegroundInfo {
         val notices = ChapterNotifications(applicationContext)
-        return notices.progress(notifId, "Koma · Обработка главы", inputData.getBoolean(TRANSLATE, false), 0f)
+        return notices.progress(QUEUE_NOTIF_ID, "Koma · Очередь глав", translating = false, progress = 0f, detail = "Подготовка…")
     }
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
-        val key = inputData.getString(CHAPTER_KEY) ?: return@withContext Result.failure()
+        val workerJob = coroutineContext[Job]
         val storage = (applicationContext as StorageHost).storage
         val dao = storage.dao
-        val task = dao.task(key)?.takeIf { it.request == inputData.getString(JOB_ID) && it.state != "PAUSED" }
-            ?: return@withContext Result.success()
-        val chapter = task.chapter
-        val name = dao.item("${chapter.sourceId}:${chapter.mangaId}")?.manga?.title ?: chapter.title
-        val label = "$name · Гл. ${chapter.number.toString().removeSuffix(".0")}"
+        val jobs = storage.jobs
         val notices = ChapterNotifications(applicationContext)
-        var progress = task.progress
         var foregroundBlocked = false
-        suspend fun show(state: String, value: Float, detail: String? = null) {
-            ensureActive()
-            progress = value
-            if (dao.advance(key, task.request, state, value, null) == 0) throw CancellationException()
-            val info = notices.progress(notifId, label, state == "TRANSLATING", value, detail)
-            if (!foregroundBlocked) {
-                try {
-                    setForeground(info)
-                } catch (cancel: CancellationException) {
-                    throw cancel
-                } catch (_: IllegalStateException) {
-                    // Android 12–16 ForegroundServiceStartNotAllowedException when started/resumed in background:
-                    // continue translating cleanly and update a standard progress notification instead of failing!
-                    foregroundBlocked = true
-                    notices.notifyFallback(notifId, info)
-                } catch (_: SecurityException) {
-                    foregroundBlocked = true
-                    notices.notifyFallback(notifId, info)
-                }
-            } else {
-                notices.notifyFallback(notifId, info)
-            }
-        }
+
+        // Acquire ForegroundService as the VERY FIRST operation before any DB or disk I/O
+        // so foreground-initiated queues promote to dataSync FGS while the app is still TOP.
+        val initialInfo = getForegroundInfo()
         try {
-            val combined = inputData.getBoolean(DOWNLOAD_AND_TRANSLATE, false)
-            val translateOnly = inputData.getBoolean(TRANSLATE, false)
-            val fraction = if (task.translate) 0.5f else 1f
-            when {
-                combined -> {
-                    show("DOWNLOADING", 0f, "Скачивание главы…")
-                    storage.store(chapter) { frac ->
-                        show("DOWNLOADING", frac * fraction)
-                    }
-                    val pages = storage.pages(chapter)
-                    show("TRANSLATING", fraction, "Подготовка перевода · ${pages.size} стр.")
-                    storage.translateChapterStored(chapter, pages) { frac, detail ->
-                        show("TRANSLATING", fraction + (1f - fraction) * frac, detail)
-                    }
-                }
-                translateOnly -> {
-                    val pages = storage.pages(chapter)
-                    show("TRANSLATING", fraction, "Подготовка перевода · ${pages.size} стр.")
-                    storage.translateChapterStored(chapter, pages) { frac, detail ->
-                        show("TRANSLATING", fraction + (1f - fraction) * frac, detail)
-                    }
-                }
-                else -> {
-                    show("DOWNLOADING", 0f, "Скачивание главы…")
-                    storage.store(chapter) { frac -> show("DOWNLOADING", frac * fraction) }
-                    if (task.translate) {
-                        dao.advance(key, task.request, "QUEUED", fraction, null)
-                        return@withContext Result.success()
-                    }
-                }
-            }
-            dao.removeTask(key, task.request)
-            Result.success()
+            setForeground(initialInfo)
         } catch (cancel: CancellationException) {
             throw cancel
-        } catch (error: Exception) {
-            val retry = error is IOException && runAttemptCount < 2
-            dao.advance(key, task.request, if (retry) "QUEUED" else "ERROR", progress,
-                error.message ?: "Не удалось обработать главу")
-            if (retry) Result.retry() else Result.failure()
-        } finally {
-            if (foregroundBlocked) notices.cancel(notifId)
+        } catch (_: IllegalStateException) {
+            foregroundBlocked = true
+            notices.notifyFallback(QUEUE_NOTIF_ID, initialInfo)
+        } catch (_: SecurityException) {
+            foregroundBlocked = true
+            notices.notifyFallback(QUEUE_NOTIF_ID, initialInfo)
         }
+
+        val deferredKeys = mutableSetOf<String>()
+        var needsNetworkWake = false
+        var needsChargingWake = false
+        var needsRetry = false
+
+        try {
+            // Run the entire queue drain inside ONE runAsBackgroundWorker session so the warm LLM
+            // stays resident across consecutive chapters and synchronously unloads BEFORE doWork() returns.
+            storage.translator.runAsBackgroundWorker {
+                jobs.onWorkerStart()
+                try {
+                    while (true) {
+                        ensureActive()
+                        val eval = jobs.pickNextTaskOrBeginTeardown(storage, deferredKeys)
+                        if (eval.hasNetworkBlocked) needsNetworkWake = true
+                        if (eval.hasChargingBlocked) needsChargingWake = true
+                        val task = eval.nextRunnable ?: break
+
+                        val chapter = task.chapter
+                        val mangaTitle = dao.item("${chapter.sourceId}:${chapter.mangaId}")?.manga?.title ?: chapter.title
+                        val label = "$mangaTitle · Гл. ${chapter.number.toString().removeSuffix(".0")}"
+                        var lastProgress = task.progress
+
+                        suspend fun show(state: String, value: Float, detail: String? = null) {
+                            currentCoroutineContext().ensureActive()
+                            lastProgress = value
+                            if (dao.advance(task.key, task.request, state, value, null) == 0) {
+                                throw CancellationException("Task paused or replaced")
+                            }
+                            val info = notices.progress(QUEUE_NOTIF_ID, label, state == "TRANSLATING", value, detail)
+                            if (!foregroundBlocked) {
+                                try {
+                                    setForeground(info)
+                                } catch (cancel: CancellationException) {
+                                    throw cancel
+                                } catch (_: IllegalStateException) {
+                                    foregroundBlocked = true
+                                    notices.notifyFallback(QUEUE_NOTIF_ID, info)
+                                } catch (_: SecurityException) {
+                                    foregroundBlocked = true
+                                    notices.notifyFallback(QUEUE_NOTIF_ID, info)
+                                }
+                            } else {
+                                notices.notifyFallback(QUEUE_NOTIF_ID, info)
+                            }
+                        }
+
+                        val taskJob = Job(workerJob)
+                        jobs.registerActiveTask(task.key, task.request, taskJob)
+                        try {
+                            val outcome = withContext(taskJob) {
+                                processTask(task, storage, dao, ::show)
+                            }
+                            if (outcome == TaskOutcome.DEFER_CHARGING) {
+                                deferredKeys.add(task.key)
+                                needsChargingWake = true
+                            }
+                        } catch (cancel: CancellationException) {
+                            withContext(NonCancellable) {
+                                dao.resetTaskIfActive(task.key, task.request)
+                            }
+                            if (workerJob?.isActive != true) {
+                                throw cancel
+                            }
+                            // Only this single task was paused/cancelled/replaced; keep draining remaining chapters.
+                        } catch (mem: MemoryPressureException) {
+                            Log.w(TAG, "Memory pressure during ${task.key}: ${mem.message}")
+                            withContext(NonCancellable) {
+                                dao.resetTaskIfActive(task.key, task.request)
+                            }
+                            needsRetry = true
+                            jobs.beginTeardown()
+                            break
+                        } catch (io: IOException) {
+                            val canRetry = runAttemptCount < 2
+                            if (canRetry) {
+                                withContext(NonCancellable) {
+                                    dao.advance(task.key, task.request, "QUEUED", lastProgress, io.message ?: "Ошибка сети")
+                                }
+                                deferredKeys.add(task.key)
+                                if (!isNetworkConnected(applicationContext)) {
+                                    needsNetworkWake = true
+                                } else {
+                                    needsRetry = true
+                                }
+                            } else {
+                                withContext(NonCancellable) {
+                                    dao.advance(
+                                        task.key,
+                                        task.request,
+                                        "ERROR",
+                                        lastProgress,
+                                        io.message ?: "Не удалось обработать главу"
+                                    )
+                                }
+                            }
+                        } catch (error: Throwable) {
+                            if (error is CancellationException) throw error
+                            Log.e(TAG, "Task ${task.key} failed (${error.javaClass.simpleName}): ${error.message}")
+                            val msg = when (error) {
+                                is OutOfMemoryError -> "Не хватило оперативной памяти для перевода"
+                                else -> error.message ?: "Не удалось обработать главу"
+                            }
+                            withContext(NonCancellable) {
+                                dao.advance(task.key, task.request, "ERROR", lastProgress, msg)
+                            }
+                            if (error is OutOfMemoryError) {
+                                runCatching { storage.translator.unloadWarm() }
+                            }
+                        } finally {
+                            taskJob.cancel()
+                            jobs.clearActiveTask(task.key, task.request)
+                        }
+                    }
+                } finally {
+                    withContext(NonCancellable) {
+                        jobs.beginTeardown()
+                    }
+                }
+            }
+            if (needsRetry) Result.retry() else Result.success()
+        } finally {
+            withContext(NonCancellable) {
+                jobs.onWorkerFinish(needsNetworkWake, needsChargingWake)
+                if (foregroundBlocked) notices.cancel(QUEUE_NOTIF_ID)
+            }
+        }
+    }
+
+    private suspend fun processTask(
+        task: DownloadTask,
+        storage: Storage,
+        dao: KomaDao,
+        show: suspend (state: String, value: Float, detail: String?) -> Unit
+    ): TaskOutcome {
+        val chapter = task.chapter
+        val lang = chapter.language.lowercase().substringBefore('-')
+        val alreadyStored = storage.local.file(chapter) != null
+        val canAutoOcr = storage.shouldAutoOcr(lang)
+
+        if (!alreadyStored) {
+            val downloadWeight = when {
+                task.translate -> 0.5f
+                canAutoOcr -> 0.7f
+                else -> 1f
+            }
+            show("DOWNLOADING", 0f, "Скачивание главы…")
+            storage.store(chapter) { frac ->
+                show("DOWNLOADING", frac * downloadWeight, null)
+            }
+            if (!task.translate) {
+                if (canAutoOcr) {
+                    try {
+                        storage.autoOcrChapterStored(chapter) { frac, detail ->
+                            show("DOWNLOADING", 0.7f + 0.3f * frac, detail)
+                        }
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (e: Throwable) {
+                        // Plain downloads must never fail if optional post-download OCR fails.
+                        Log.w(TAG, "Optional post-download auto-OCR failed for ${chapter.key}: ${e.message}")
+                    }
+                }
+                dao.removeTask(task.key, task.request)
+                return TaskOutcome.COMPLETED
+            }
+            // Chapter CBZ is now on disk and translate==true. Always run post-download OCR while
+            // models are already installed so Room OCR cache is warm even if translation waits for
+            // charger or the LLM model isn't installed yet.
+            val postDownload = task.copy(progress = 0.5f, state = "QUEUED")
+            val waitingForCharger = storage.isTaskWaitingForCharger(postDownload)
+            if (canAutoOcr) {
+                try {
+                    storage.autoOcrChapterStored(chapter) { frac, detail ->
+                        val p = if (waitingForCharger) 0.5f else 0.5f + 0.2f * frac
+                        show(if (waitingForCharger) "DOWNLOADING" else "TRANSLATING", p, detail)
+                    }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (e: Throwable) {
+                    Log.w(TAG, "Post-download auto-OCR failed for ${chapter.key}: ${e.message}")
+                }
+            }
+            if (waitingForCharger) {
+                dao.advance(task.key, task.request, "QUEUED", 0.5f, null)
+                return TaskOutcome.DEFER_CHARGING
+            }
+        } else if (!task.translate) {
+            if (canAutoOcr) {
+                try {
+                    storage.autoOcrChapterStored(chapter) { frac, detail ->
+                        show("DOWNLOADING", 0.7f + 0.3f * frac, detail)
+                    }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (e: Throwable) {
+                    Log.w(TAG, "Optional auto-OCR for stored chapter failed (${chapter.key}): ${e.message}")
+                }
+            }
+            dao.removeTask(task.key, task.request)
+            return TaskOutcome.COMPLETED
+        } else if (storage.isTaskWaitingForCharger(task)) {
+            return TaskOutcome.DEFER_CHARGING
+        }
+
+        val pages = storage.pages(chapter)
+        val startProgress = if (!alreadyStored && canAutoOcr) 0.7f else 0.5f
+        show("TRANSLATING", startProgress, "Подготовка перевода · ${pages.size} стр.")
+        storage.translateChapterStored(chapter, pages) { frac, detail ->
+            show("TRANSLATING", 0.5f + 0.5f * frac, detail)
+        }
+        dao.removeTask(task.key, task.request)
+        return TaskOutcome.COMPLETED
     }
 }

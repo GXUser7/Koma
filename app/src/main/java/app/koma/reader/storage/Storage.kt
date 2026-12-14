@@ -42,7 +42,7 @@ class Storage(context: Context) {
     var profile: () -> String = { "litert_hymt3" }
     var charging: () -> Boolean = { false }
 
-    private val jobs = ChapterJobs(app, dao)
+    internal val jobs = ChapterJobs(app, dao)
     private val notices = ChapterNotifications(app)
     private val chapterLocks = Array(32) { Mutex() }
     private val pageLocks = Array(64) { Mutex() }
@@ -331,6 +331,115 @@ class Storage(context: Context) {
     }
 
     /**
+     * Batch-OCR uncached pages in [pageIndices] for Reader lookahead before loading the LLM:
+     * skips pages already having OCR or full translation in Room, fetches missing page files
+     * (propagating cancellation and focus-page errors cleanly), and runs ONE batched OCR pass
+     * saving `TranslatedPage(..., profile = "")` into Room.
+     */
+    suspend fun preOcrReaderPages(
+        chapter: Chapter,
+        pages: List<Page>,
+        pageIndices: List<Int>,
+        language: String
+    ) = withContext(Dispatchers.IO) {
+        val lang = language.lowercase().substringBefore('-')
+        if (lang == "ru" || pageIndices.isEmpty()) return@withContext
+        val validIndices = pageIndices.filter { it in pages.indices }.distinct()
+        if (validIndices.isEmpty()) return@withContext
+        val missing = validIndices.filter { idx ->
+            dao.translation(chapter.key, idx)?.data?.language != lang
+        }
+        if (missing.isEmpty()) return@withContext
+        val focusPage = validIndices.first()
+        val pending = mutableListOf<BurstPage>()
+        for (idx in missing) {
+            ensureActive()
+            val file = try {
+                pageFile(chapter, pages, idx)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                if (idx == focusPage) throw e else continue
+            }
+            pending.add(BurstPage(idx, file))
+        }
+        if (pending.isEmpty()) return@withContext
+        val filesByIndex = pending.associate { it.index to it.file }
+        translator.ocrBatch(
+            pages = pending,
+            language = lang,
+            loadCached = { idx -> dao.translation(chapter.key, idx)?.data },
+            save = { idx, data ->
+                ensureActive()
+                db.withTransaction {
+                    if (filesByIndex[idx]?.isFile == true) {
+                        dao.putTranslation(TranslatedPageEntity(chapter.key, idx, data))
+                    }
+                }
+            }
+        )
+    }
+
+    internal fun shouldAutoOcr(language: String): Boolean {
+        val lang = language.lowercase().substringBefore('-')
+        if (!shouldRunAutoOcr(lang, modelsReady = true)) return false
+        return ::translator.isInitialized && translator.canAutoOcr(lang)
+    }
+
+    /**
+     * Automatically detect bubbles and run OCR for all un-OCR'd pages of a stored chapter,
+     * persisting `TranslatedPage(..., profile = "")` to Room so subsequent LLM translation starts
+     * instantaneously without unloading for OCR.
+     */
+    internal suspend fun autoOcrChapterStored(
+        chapter: Chapter,
+        onProgress: suspend (Float, String) -> Unit = { _, _ -> }
+    ) = withContext(Dispatchers.IO) {
+        val lang = chapter.language.lowercase().substringBefore('-')
+        if (!shouldAutoOcr(lang)) return@withContext
+        val source = local.file(chapter) ?: return@withContext
+        val pages = storedPages(source)
+        if (pages.isEmpty()) return@withContext
+        val needsOcr = pages.indices.filter { idx ->
+            dao.translation(chapter.key, idx)?.data?.language != lang
+        }
+        if (needsOcr.isEmpty()) return@withContext
+        val dir = pageDir(chapter).apply { mkdirs() }
+        var ocrDone = 0
+        for (chunk in needsOcr.chunked(2)) {
+            ensureActive()
+            Stages.yieldToForegroundIfWaiting()
+            val extracted = mutableListOf<BurstPage>()
+            try {
+                for (idx in chunk) {
+                    ensureActive()
+                    val tmp = File.createTempFile("auto_ocr_${idx}_", ".part", dir)
+                    extractPage(source, pages, idx, tmp)
+                    extracted.add(BurstPage(idx, tmp))
+                }
+                translator.ocrBatch(
+                    pages = extracted,
+                    language = lang,
+                    loadCached = { idx -> dao.translation(chapter.key, idx)?.data },
+                    save = { idx, data ->
+                        ensureActive()
+                        db.withTransaction {
+                            dao.putTranslation(TranslatedPageEntity(chapter.key, idx, data))
+                        }
+                        ocrDone++
+                        onProgress(
+                            (ocrDone.toFloat() / needsOcr.size).coerceIn(0f, 1f),
+                            "Поиск текста · $ocrDone / ${needsOcr.size} стр."
+                        )
+                    }
+                )
+            } finally {
+                extracted.forEach { it.file.delete() }
+            }
+        }
+    }
+
+    /**
      * 2-pass chapter pre-translation for DownloadAndTranslateWorker:
      * - Fails fast if the chosen translator model is not installed yet (never hangs on 3.6 GB download).
      * - Protects warm LLM from ON_STOP / TRIM_MEMORY_UI_HIDDEN via [MangaTranslator.runAsBackgroundWorker].
@@ -460,7 +569,18 @@ class Storage(context: Context) {
 
     fun schedule(hours: Int, wifiOnly: Boolean) = jobs.schedule(hours, wifiOnly)
     fun checkNow() = jobs.checkNow()
-    suspend fun chargingChanged() = jobs.chargingChanged(charging())
+    suspend fun chargingChanged() = jobs.chargingChanged(this)
+    suspend fun reconcilePendingQueue() = jobs.reconcile(this)
+    internal suspend fun kickQueue(expedited: Boolean = false) = jobs.kick(this, expedited)
+
+    fun isTaskWaitingForCharger(task: DownloadTask): Boolean =
+        isTaskWaitingForCharger(
+            task = task,
+            chargingOnlySetting = charging(),
+            isDeviceCharging = isDeviceCharging(app),
+            isChapterDownloaded = task.progress >= 0.5f || local.file(task.chapter) != null
+        )
+
     suspend fun enqueue(
         chapter: Chapter,
         translate: Boolean = false,
@@ -471,12 +591,13 @@ class Storage(context: Context) {
         val ru = translate && !target.language.equals("ru", true)
         val stored = local.file(target) != null
         if (stored && !ru) return@withContext
-        jobs.start(DownloadTask(target, ru, immediate = now), requiresNetwork = !stored, chargingOnly = ru && !now && charging())
+        val initialProgress = if (stored && ru) 0.5f else 0f
+        jobs.start(DownloadTask(target, ru, progress = initialProgress, immediate = now), this@Storage)
     }
 
     suspend fun now(task: DownloadTask) = enqueue(task.chapter, task.translate, now = true)
-    suspend fun pause(task: DownloadTask) = jobs.stop(task, pause = true)
-    suspend fun cancel(task: DownloadTask) = jobs.stop(task, pause = false)
+    suspend fun pause(task: DownloadTask) = jobs.stop(task, pause = true, storage = this)
+    suspend fun cancel(task: DownloadTask) = jobs.stop(task, pause = false, storage = this)
 
     internal suspend fun store(chapter: Chapter, onPage: suspend (Float) -> Unit) = withContext(Dispatchers.IO) {
         lock(chapter).withLock {

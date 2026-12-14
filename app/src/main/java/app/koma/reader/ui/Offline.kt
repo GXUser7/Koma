@@ -21,9 +21,46 @@ import app.koma.reader.ml.*
 import coil3.imageLoader
 import kotlinx.coroutines.*
 
+import android.Manifest
+import android.app.Activity
 import android.app.ActivityManager
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings as AndroidSettings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+
+internal tailrec fun Context.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
+internal fun Context.hasNotificationPermission(): Boolean =
+    Build.VERSION.SDK_INT < 33 ||
+        ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+
+internal fun Context.openNotificationSettings() {
+    val intent = if (Build.VERSION.SDK_INT >= 26) {
+        Intent(AndroidSettings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(AndroidSettings.EXTRA_APP_PACKAGE, packageName)
+    } else {
+        Intent(AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null))
+    }.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    runCatching { startActivity(intent) }.onFailure {
+        val fallback = Intent(AndroidSettings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { startActivity(fallback) }
+    }
+}
 
 const val GB = 1073741824L
 fun bytes(value: Long): String = if (value >= GB) "%.2f ГБ".format(value.toDouble() / GB)
@@ -55,14 +92,15 @@ fun profileSubtitle(id: String): String = when (normalizeProfile(id)) {
     "litert_gemma4_e4b" -> "Флагманский быстрый GPU · 12–16 ГБ"
     "litert_gemma4_e2b" -> "Быстрый GPU для 8 ГБ · 3.50/5"
     "plamo3_2b" -> "Живой перевод манги · 1.68 ГБ · 6–8+ ГБ"
-    "hymt3_7b" -> "Студийный перевод 4.53/5 · 12–16 ГБ · Adreno / ночной предперевод"
+    "hymt3_7b" -> "Студийный перевод 4.53/5 · 12–16 ГБ · Vulkan/OpenCL GPU"
     "litert_hymt3" -> "Быстрый GPU без нагрева · 3.85/5 · 6–8+ ГБ"
-    "hymt3" -> "Быстрый CPU для любых телефонов · 3.85/5 · 6+ ГБ"
+    "hymt3" -> "Vulkan GPU / CPU для любых телефонов · 3.85/5 · 6+ ГБ"
     "fast" -> "Без загрузки ИИ · ~30 МБ на язык · Google ML Kit"
     else -> ""
 }
 
 private fun backendLabel(kind: BackendKind?): String? = when (kind) {
+    BackendKind.LLAMA_VULKAN -> "Vulkan GPU"
     BackendKind.LLAMA_OPENCL -> "OpenCL GPU"
     BackendKind.LLAMA_CPU -> "ARM CPU"
     BackendKind.LITERT_NPU -> "LiteRT NPU"
@@ -88,6 +126,34 @@ fun Offline() {
     val models = states.values.sumOf { it.downloaded }
     val ctx = LocalContext.current
     var refresh by remember { mutableIntStateOf(0) }
+    var notificationsGranted by remember { mutableStateOf(ctx.hasNotificationPermission()) }
+    var askedNotifOnce by rememberSaveable { mutableStateOf(false) }
+    var notifAskedAtMs by remember { mutableLongStateOf(0L) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                notificationsGranted = ctx.hasNotificationPermission()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        notificationsGranted = granted
+        if (!granted && Build.VERSION.SDK_INT >= 33) {
+            val activity = ctx.findActivity()
+            val canAskAgain = activity != null &&
+                ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.POST_NOTIFICATIONS)
+            val autoDenied = (System.currentTimeMillis() - notifAskedAtMs) < 400L
+            if (!canAskAgain && (askedNotifOnce || autoDenied)) {
+                ctx.openNotificationSettings()
+            }
+        }
+        askedNotifOnce = true
+    }
 
     LaunchedEffect(Unit) { manager.refresh() }
 
@@ -282,7 +348,13 @@ fun Offline() {
                     else -> {
                         val dlLabel = if (state.downloaded > 0L) "Продолжить"
                         else "Скачать · ${spec?.let { bytes(it.bytes) }.orEmpty()}"
-                        Square(R.drawable.ic_download, dlLabel, label = true) { manager.download(id) }
+                        Square(R.drawable.ic_download, dlLabel, label = true) {
+                            if (Build.VERSION.SDK_INT >= 33 && !notificationsGranted && !askedNotifOnce) {
+                                notifAskedAtMs = System.currentTimeMillis()
+                                notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            }
+                            manager.download(id)
+                        }
                         if (state.downloaded > 0L) Square(R.drawable.ic_delete, "Удалить") { remove = id }
                     }
                 }
@@ -319,7 +391,13 @@ fun Offline() {
                         R.drawable.ic_download,
                         if (state.downloaded > 0L) "Продолжить" else "Скачать",
                         label = true
-                    ) { manager.download(spec.id) }
+                    ) {
+                        if (Build.VERSION.SDK_INT >= 33 && !notificationsGranted && !askedNotifOnce) {
+                            notifAskedAtMs = System.currentTimeMillis()
+                            notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                        manager.download(spec.id)
+                    }
                     if (state.downloaded > 0L) Square(R.drawable.ic_delete, "Удалить") { remove = spec.id }
                 }
             }
@@ -336,6 +414,29 @@ fun Offline() {
                     }
                     if (hasActive) Link("Пауза") {
                         model.action { tasks.forEach { model.storage.pause(it) } }
+                    }
+                }
+            }
+            if (Build.VERSION.SDK_INT >= 33 && !notificationsGranted) {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = C.surfaceContainerHigh,
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Symbol(R.drawable.ic_notifications, null, 20, C.primary)
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Name("Уведомления выключены", 1)
+                            Meta("Включите уведомления, чтобы видеть прогресс фонового перевода", 2)
+                        }
+                        Square(R.drawable.ic_notifications, "Включить", label = true, primary = true) {
+                            notifAskedAtMs = System.currentTimeMillis()
+                            notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
                     }
                 }
             }

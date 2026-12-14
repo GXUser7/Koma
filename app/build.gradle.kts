@@ -31,7 +31,13 @@ android {
         localeFilters += listOf("ru", "en")
     }
     buildTypes {
+        debug {
+            applicationIdSuffix = ".dev"
+            versionNameSuffix = "-dev"
+            manifestPlaceholders["appLabel"] = "Koma Dev"
+        }
         release {
+            manifestPlaceholders["appLabel"] = "Koma"
             isMinifyEnabled = true
             isShrinkResources = true
             // Sign with debug key so APK installs directly on tester devices and upgrades smoothly

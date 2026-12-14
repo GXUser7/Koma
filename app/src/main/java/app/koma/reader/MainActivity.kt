@@ -31,6 +31,23 @@ class MainActivity : ComponentActivity() {
         setContent { KomaTheme { Koma(model) } }
     }
 
+    override fun onResume() {
+        super.onResume()
+        (application as KomaApp).onActivityResumed()
+    }
+
+    override fun onPause() {
+        (application as KomaApp).onActivityPaused(isChangingConfigurations)
+        super.onPause()
+    }
+
+    override fun onStop() {
+        if (!isChangingConfigurations) {
+            (application as KomaApp).onActivityStopped()
+        }
+        super.onStop()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         intent.data?.let(model::login)

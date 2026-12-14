@@ -25,7 +25,11 @@ import app.koma.reader.core.*
 import app.koma.reader.storage.*
 import kotlinx.coroutines.*
 
+import android.Manifest
 import android.graphics.BitmapFactory
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.pager.*
@@ -33,6 +37,7 @@ import androidx.compose.ui.geometry.*
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.*
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.*
 import androidx.compose.ui.text.style.TextAlign
 import app.koma.reader.ml.*
@@ -46,15 +51,18 @@ import me.saket.telephoto.zoomable.coil3.ZoomableAsyncImage
 import me.saket.telephoto.zoomable.spatial.CoordinateSpace
 import me.saket.telephoto.zoomable.spatial.isSpecified
 
+private var readerNotifAutoPrompted = false
+
 @Composable
 fun Reader(book: Reading) {
     val model = vm
     val ops = actions.current
+    val context = LocalContext.current
     val chapter = book.item.chapter
     val translator = model.storage.translator
     val manager = translator.models
 
-    var pages by remember { mutableStateOf<List<Page>>(emptyList()) }
+    var pages by remember { mutableStateOf(model.cachedReaderPages(chapter.key).orEmpty()) }
     var failed by remember { mutableStateOf<String?>(null) }
     var attempt by remember { mutableIntStateOf(0) }
     var hud by rememberSaveable { mutableStateOf(true) }
@@ -65,10 +73,26 @@ fun Reader(book: Reading) {
     var showSheet by remember { mutableStateOf(false) }
     var showGlossary by remember { mutableStateOf(false) }
 
+    val notifPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    fun requestNotificationsIfNeeded(explicit: Boolean) {
+        if (Build.VERSION.SDK_INT >= 33 && !context.hasNotificationPermission()) {
+            if (explicit || !readerNotifAutoPrompted) {
+                readerNotifAutoPrompted = true
+                notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
     val prefs by model.settings.collectAsStateWithLifecycle()
     val activeProfile = normalizeProfile(prefs.profile)
     val modelStates by manager.states.collectAsStateWithLifecycle()
     val liveStatus by translator.status.collectAsStateWithLifecycle()
+    val controllerError by model.readerError.collectAsStateWithLifecycle()
+    val effectiveStatus = if (controllerError != null && liveStatus !is TranslationStatus.Error) {
+        controllerError!!
+    } else {
+        liveStatus
+    }
     val prefetchState by translator.prefetch.collectAsStateWithLifecycle()
     val chapterTranslations by remember(chapter.key) {
         model.dao.observeChapterTranslations(chapter.key)
@@ -83,14 +107,23 @@ fun Reader(book: Reading) {
 
     LaunchedEffect(Unit) { manager.refresh() }
 
-    // Cleanly stop ONLY Reader's coordinator when leaving Reader (never interrupt background chapter workers!).
+    // Track Reader open/close cleanly: ignore Activity recreation on rotation/theme change,
+    // and let Option B background handoff finish when Activity is destroyed in background.
     DisposableEffect(Unit) {
+        translator.onReaderOpened()
         onDispose {
-            model.stopReaderTranslation(closingReader = true)
+            val changing = context.findActivity()?.isChangingConfigurations == true
+            if (!changing) {
+                model.onReaderDisposed()
+            }
         }
     }
 
     LaunchedEffect(attempt) {
+        if (attempt == 0 && pages.isNotEmpty()) {
+            page = page.coerceIn(pages.indices)
+            return@LaunchedEffect
+        }
         failed = null
         try {
             val result = model.storage.pages(chapter)
@@ -129,7 +162,11 @@ fun Reader(book: Reading) {
         wasInstalled = selectedInstalled
     }
 
-    // ViewModel-scoped priority demand scheduler:
+    LaunchedEffect(ru) {
+        if (ru) requestNotificationsIfNeeded(explicit = false)
+    }
+
+    // Application-scoped priority demand scheduler:
     // - Always translates visible page N FIRST, then prefetches N+1, N+2 in background.
     // - Swiping onto an already-prefetching page promotes it in-place with ZERO cancellation.
     // - Swiping 1 page away lets the neighbor page finish cleanly ("Завершаю стр. P+1 → дальше эта…").
@@ -320,7 +357,8 @@ fun Reader(book: Reading) {
                                 showSheet = true
                             } else {
                                 translated = !translated
-                                if (!translated) model.stopReaderTranslation(closingReader = false)
+                                if (translated) requestNotificationsIfNeeded(explicit = true)
+                                else model.stopReaderTranslation(closingReader = false)
                             }
                         }
                     }
@@ -331,7 +369,7 @@ fun Reader(book: Reading) {
             // downloading, missing/incomplete model, or errored. Hidden once current page is ready!
             if (ru && !currentPageReady && hasPages) {
                 TranslationStatusBanner(
-                    status = liveStatus,
+                    status = effectiveStatus,
                     activeProfile = activeProfile,
                     modelState = selectedModelState,
                     finishingNeighborPage = finishingNeighborPage,
@@ -339,7 +377,10 @@ fun Reader(book: Reading) {
                     onJumpToCurrentNow = {
                         model.requestReaderTranslation(chapter, pages, page, lang, activeProfile, enabled = true, forceImmediate = true)
                     },
-                    onDownload = { manager.download(activeProfile) },
+                    onDownload = {
+                        requestNotificationsIfNeeded(explicit = true)
+                        manager.download(activeProfile)
+                    },
                     onCancelDownload = { manager.pause(activeProfile) },
                     onStopTranslation = {
                         model.stopReaderTranslation(closingReader = false)
@@ -433,7 +474,8 @@ fun Reader(book: Reading) {
             onDismiss = { showSheet = false },
             onToggleTranslated = { on ->
                 translated = on && lang != "ru"
-                if (!translated) model.stopReaderTranslation(closingReader = false)
+                if (translated) requestNotificationsIfNeeded(explicit = true)
+                else model.stopReaderTranslation(closingReader = false)
             },
             onSelectLang = { code ->
                 lang = code
@@ -446,7 +488,10 @@ fun Reader(book: Reading) {
                 model.configure { it.copy(profile = id) }
                 if (lang != "ru") translated = true
             },
-            onDownloadModel = { id -> manager.download(id) },
+            onDownloadModel = { id ->
+                requestNotificationsIfNeeded(explicit = true)
+                manager.download(id)
+            },
             onPauseDownload = { id -> manager.pause(id) },
             onRetranslatePage = {
                 showSheet = false
@@ -457,6 +502,7 @@ fun Reader(book: Reading) {
             },
             onPretranslateChapter = {
                 showSheet = false
+                requestNotificationsIfNeeded(explicit = true)
                 model.action {
                     model.storage.enqueue(chapter, translate = true, now = true, languageOverride = lang)
                     model.message("Предперевод главы поставлен в очередь")

@@ -1,9 +1,14 @@
 package app.koma.reader.ml
 
 import android.app.ActivityManager
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.graphics.BitmapFactory
+import android.os.Build
+import android.os.PowerManager
 import android.util.Log
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.ProcessLifecycleOwner
 import com.google.mlkit.common.model.DownloadConditions
 import com.google.mlkit.nl.translate.TranslateLanguage
 import com.google.mlkit.nl.translate.Translation
@@ -14,6 +19,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
@@ -42,24 +48,37 @@ data class BurstPage(val index: Int, val file: File)
  * is NEVER cancelled/unloaded mid-flight when the user switches apps or locks the screen,
  * while warm LLM RAM is immediately reclaimed as soon as background work completes.
  */
-internal class LifecycleUnloadGuard(private val onUnload: () -> Unit) {
+internal class LifecycleUnloadGuard(
+    initialInBackground: Boolean = true,
+    private val onUnload: () -> Unit
+) {
     private val lock = Any()
-    private var appInBackground = false
+    private var appInBackground = initialInBackground
     private var activeWorkers = 0
     private var pendingBackgroundUnload = false
+    private var urgentUnloadPending = false
+
+    val isAppInBackground: Boolean
+        get() = synchronized(lock) { appInBackground }
 
     val hasActiveWorker: Boolean
         get() = synchronized(lock) { activeWorkers > 0 }
 
     /** Re-check inside exclusive lock so a rapid background->foreground bounce never unloads a freshly-used model. */
     fun shouldUnloadNow(): Boolean = synchronized(lock) {
-        activeWorkers == 0 && (appInBackground || pendingBackgroundUnload)
+        urgentUnloadPending || (activeWorkers == 0 && (appInBackground || pendingBackgroundUnload))
+    }
+
+    /** Mark any pending urgent unload as satisfied after unloadWarmLocked() completes. */
+    fun clearUrgentUnload() {
+        synchronized(lock) { urgentUnloadPending = false }
     }
 
     fun onAppForeground() {
         synchronized(lock) {
             appInBackground = false
             pendingBackgroundUnload = false
+            urgentUnloadPending = false
         }
     }
 
@@ -72,7 +91,30 @@ internal class LifecycleUnloadGuard(private val onUnload: () -> Unit) {
                 false
             } else {
                 pendingBackgroundUnload = false
+                if (urgent) urgentUnloadPending = true
                 true
+            }
+        }
+        if (shouldUnload) onUnload()
+        return shouldUnload
+    }
+
+    /**
+     * Memory-pressure hook completely decoupled from [appInBackground] so foreground
+     * TRIM_MEMORY_RUNNING_CRITICAL never flips background state.
+     */
+    fun onMemoryPressure(urgentAbortWorker: Boolean, unloadIfIdle: Boolean = true): Boolean {
+        val shouldUnload = synchronized(lock) {
+            when {
+                urgentAbortWorker -> {
+                    urgentUnloadPending = true
+                    true
+                }
+                activeWorkers == 0 && unloadIfIdle -> {
+                    urgentUnloadPending = true
+                    true
+                }
+                else -> false
             }
         }
         if (shouldUnload) onUnload()
@@ -83,18 +125,21 @@ internal class LifecycleUnloadGuard(private val onUnload: () -> Unit) {
         synchronized(lock) { activeWorkers++ }
     }
 
-    /** Returns true if deferred background unload was triggered upon last worker exit. */
-    fun exitWorker(): Boolean {
+    /**
+     * Decrement active workers and return whether deferred background/urgent unload is due.
+     * When [invokeCallback] is false, caller performs synchronous unload directly (e.g. before stopping FGS).
+     */
+    fun exitWorker(invokeCallback: Boolean = true): Boolean {
         val shouldUnload = synchronized(lock) {
             activeWorkers = (activeWorkers - 1).coerceAtLeast(0)
-            if (activeWorkers == 0 && (appInBackground || pendingBackgroundUnload)) {
+            if (activeWorkers == 0 && (appInBackground || pendingBackgroundUnload || urgentUnloadPending)) {
                 pendingBackgroundUnload = false
                 true
             } else {
                 false
             }
         }
-        if (shouldUnload) onUnload()
+        if (shouldUnload && invokeCallback) onUnload()
         return shouldUnload
     }
 }
@@ -122,7 +167,9 @@ internal class ReaderPrefetchCore(
     private val onAllReady: () -> Unit = {},
     private val onAbortCurrent: () -> Unit = {},
     private val onForegroundDemand: (Boolean) -> Unit = {},
-    private val onPromoteInFlight: (page: Int) -> Unit = {}
+    private val onPromoteInFlight: (page: Int) -> Unit = {},
+    private val preOcrWindow: (suspend (chapterKey: String, pageIndices: List<Int>, language: String) -> Unit)? = null,
+    private val shouldBatchPreOcr: (() -> Boolean)? = null
 ) {
     data class Demand(
         val chapterKey: String,
@@ -140,8 +187,34 @@ internal class ReaderPrefetchCore(
     private var pageJob: Job? = null
     @Volatile private var inFlightChapter: String? = null
     @Volatile private var inFlightPage: Int? = null
+    @Volatile private var allReadyForDemand: Demand? = null
+    @Volatile private var failedFatalDemand: Demand? = null
+    @Volatile private var pendingWork: Boolean = false
     private val failedPrefetchPages = java.util.Collections.synchronizedSet(mutableSetOf<Int>())
+    private val preOcredPages = java.util.Collections.synchronizedSet(mutableSetOf<Int>())
     private val wakeup = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+
+    /** Thread-safe, synchronous check whether Reader currently has unfinished demand or an in-flight page. */
+    fun hasPendingWork(): Boolean {
+        val demand = currentDemand.get() ?: return false
+        if (demand.totalPages <= 0 || demand.visiblePage !in 0 until demand.totalPages) return false
+        if (inFlightPage != null) return true
+        if (allReadyForDemand == demand) return false
+        if (failedFatalDemand == demand) return false
+        return pendingWork
+    }
+
+    /** Clear any fatal pause state and wake the loop if unfinished demand exists (e.g. on foreground resume). */
+    fun resumeIfNeeded() {
+        val demand = currentDemand.get() ?: return
+        if (demand.totalPages <= 0 || demand.visiblePage !in 0 until demand.totalPages) return
+        if (allReadyForDemand == demand) return
+        failedFatalDemand = null
+        failedPrefetchPages.clear()
+        pendingWork = true
+        ensureLoopRunning()
+        wakeup.trySend(Unit)
+    }
 
     fun request(demand: Demand, forceImmediate: Boolean = false) {
         val prev = currentDemand.getAndSet(demand)
@@ -150,15 +223,22 @@ internal class ReaderPrefetchCore(
             prev.language == demand.language &&
             prev.profile == demand.profile &&
             prev.revision == demand.revision
+        if (sameContext && prev.visiblePage == demand.visiblePage && !forceImmediate &&
+            loopJob?.isActive == true && failedFatalDemand != demand
+        ) {
+            return
+        }
+        failedFatalDemand = null
         if (!sameContext || forceImmediate) {
             failedPrefetchPages.clear()
+            preOcredPages.clear()
+            allReadyForDemand = null
         } else {
             // If user explicitly navigated onto a page that previously failed during background prefetch, retry it!
             failedPrefetchPages.remove(demand.visiblePage)
+            if (allReadyForDemand != demand) allReadyForDemand = null
         }
-        if (sameContext && prev.visiblePage == demand.visiblePage && !forceImmediate && loopJob?.isActive == true) {
-            return
-        }
+        pendingWork = demand.totalPages > 0 && demand.visiblePage in 0 until demand.totalPages
         val runningPage = inFlightPage
         val runningChapter = inFlightChapter
         val sameRunningContext = sameContext && runningChapter == demand.chapterKey
@@ -197,7 +277,11 @@ internal class ReaderPrefetchCore(
 
     fun stop() {
         currentDemand.set(null)
+        allReadyForDemand = null
+        failedFatalDemand = null
+        pendingWork = false
         failedPrefetchPages.clear()
+        preOcredPages.clear()
         onForegroundDemand(false)
         val running = inFlightPage != null
         synchronized(lock) {
@@ -220,97 +304,161 @@ internal class ReaderPrefetchCore(
     }
 
     private suspend fun runLoop() {
-        while (true) {
-            val demand = currentDemand.get()
-            if (demand == null || demand.totalPages <= 0 || demand.visiblePage !in 0 until demand.totalPages) {
-                inFlightPage = null
-                inFlightChapter = null
-                onForegroundDemand(false)
-                onState("", null, null, null)
-                wakeup.receive()
-                continue
-            }
-            val endPage = (demand.visiblePage + demand.lookahead).coerceAtMost(demand.totalPages - 1)
-            var nextPage: Int? = null
-            // Priority order: ALWAYS visiblePage FIRST, then visiblePage+1 .. visiblePage+lookahead.
-            for (candidate in demand.visiblePage..endPage) {
-                val latest = currentDemand.get()
-                if (latest == null || latest != demand) break
-                if (candidate != demand.visiblePage && candidate in failedPrefetchPages) continue
-                val ready = try {
-                    isReady(demand.chapterKey, candidate, demand.language, demand.profile)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Throwable) {
-                    false
+        try {
+            while (true) {
+                // Drain any pending conflated wakeup BEFORE reading demand/flags so a stale initial trySend()
+                // can never immediately wake a subsequent fatal-failure or all-ready park.
+                wakeup.tryReceive()
+                val demand = currentDemand.get()
+                if (demand == null || demand.totalPages <= 0 || demand.visiblePage !in 0 until demand.totalPages) {
+                    inFlightPage = null
+                    inFlightChapter = null
+                    pendingWork = false
+                    onForegroundDemand(false)
+                    onState("", null, null, null)
+                    wakeup.receive()
+                    continue
                 }
-                if (!ready) {
-                    nextPage = candidate
-                    break
+                if (failedFatalDemand == demand || allReadyForDemand == demand) {
+                    wakeup.receive()
+                    continue
                 }
-            }
-            // If demand changed while checking cache, re-evaluate immediately.
-            if (currentDemand.get() != demand) continue
-
-            if (nextPage == null) {
-                inFlightPage = null
-                inFlightChapter = null
-                onForegroundDemand(false)
-                onState(demand.chapterKey, demand.visiblePage, null, null)
-                onAllReady()
-                wakeup.receive()
-                continue
-            }
-
-            val pageToRun = nextPage
-            val startedAsForeground = pageToRun == demand.visiblePage
-            onForegroundDemand(startedAsForeground)
-            inFlightChapter = demand.chapterKey
-            inFlightPage = pageToRun
-            val isPrefetchLambda: () -> Boolean = {
-                val cur = currentDemand.get()
-                cur == null || cur.chapterKey != demand.chapterKey || cur.visiblePage != pageToRun
-            }
-            // Do NOT display prefetchingPage before processPage actually enters Stages.gate!
-            // MangaTranslator sets prefetchingPage + live stage once execution genuinely starts.
-            onState(demand.chapterKey, demand.visiblePage, pageToRun, null)
-
-            val job = scope.launch {
-                processPage(demand.chapterKey, pageToRun, demand.language, demand.profile, isPrefetchLambda)
-            }
-            synchronized(lock) { pageJob = job }
-            var failedFatal = false
-            try {
-                job.join()
-            } finally {
-                synchronized(lock) {
-                    if (pageJob === job) pageJob = null
-                }
-                inFlightPage = null
-                inFlightChapter = null
-            }
-            if (job.isCancelled && currentDemand.get() == demand) {
-                failedFatal = true
-            } else if (currentDemand.get() == demand) {
-                val nowReady = runCatching {
-                    isReady(demand.chapterKey, pageToRun, demand.language, demand.profile)
-                }.getOrDefault(false)
-                if (!nowReady) {
-                    if (pageToRun == demand.visiblePage) {
-                        // Foreground page failed: wait for retry or swipe instead of tight-looping.
-                        failedFatal = true
-                    } else {
-                        // Background prefetch page failed: mark failed for this window so loop can still try N+2
-                        // without hanging, and automatically retry if the user navigates onto it!
-                        failedPrefetchPages.add(pageToRun)
+                val endPage = (demand.visiblePage + demand.lookahead).coerceAtMost(demand.totalPages - 1)
+                val missingInWindow = mutableListOf<Int>()
+                // Priority order: ALWAYS visiblePage FIRST, then visiblePage+1 .. visiblePage+lookahead.
+                for (candidate in demand.visiblePage..endPage) {
+                    val latest = currentDemand.get()
+                    if (latest == null || latest != demand) break
+                    if (candidate != demand.visiblePage && candidate in failedPrefetchPages) continue
+                    val ready = try {
+                        isReady(demand.chapterKey, candidate, demand.language, demand.profile)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (!ready) {
+                        missingInWindow.add(candidate)
+                        if (preOcrWindow == null) break
                     }
                 }
+                // If demand changed while checking cache, re-evaluate immediately.
+                if (currentDemand.get() != demand) continue
+
+                val nextPage = missingInWindow.firstOrNull()
+                if (nextPage == null) {
+                    inFlightPage = null
+                    inFlightChapter = null
+                    allReadyForDemand = demand
+                    pendingWork = false
+                    onForegroundDemand(false)
+                    onState(demand.chapterKey, demand.visiblePage, null, null)
+                    onAllReady()
+                    wakeup.receive()
+                    continue
+                }
+
+                // Batch-OCR uncached pages in the lookahead window ONCE before loading LLM so low-RAM devices
+                // and cold starts never thrash unload/reload between consecutive pages.
+                if (preOcrWindow != null && demand.language != "ru") {
+                    val toPreOcr = missingInWindow.filter { it !in preOcredPages }
+                    val wantsBatch = toPreOcr.size >= 2 && (shouldBatchPreOcr?.invoke() ?: true)
+                    if (wantsBatch) {
+                        onForegroundDemand(demand.visiblePage in toPreOcr)
+                        inFlightChapter = demand.chapterKey
+                        inFlightPage = nextPage
+                        onState(demand.chapterKey, demand.visiblePage, nextPage, null)
+                        val preJob = scope.launch {
+                            try {
+                                preOcrWindow(demand.chapterKey, toPreOcr, demand.language)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Throwable) {
+                                // Fall back cleanly to per-page processPage so foreground error UX runs normally.
+                            }
+                        }
+                        synchronized(lock) { pageJob = preJob }
+                        try {
+                            preJob.join()
+                        } finally {
+                            synchronized(lock) {
+                                if (pageJob === preJob) pageJob = null
+                            }
+                            inFlightPage = null
+                            inFlightChapter = null
+                        }
+                        if (preJob.isCancelled) {
+                            if (currentDemand.get() == demand) {
+                                failedFatalDemand = demand
+                                pendingWork = false
+                                onForegroundDemand(false)
+                                onState(demand.chapterKey, demand.visiblePage, null, null)
+                                wakeup.receive()
+                            }
+                            continue
+                        }
+                        preOcredPages.addAll(toPreOcr)
+                        if (currentDemand.get() != demand) continue
+                    }
+                }
+
+                val pageToRun = nextPage
+                val startedAsForeground = pageToRun == demand.visiblePage
+                onForegroundDemand(startedAsForeground)
+                inFlightChapter = demand.chapterKey
+                inFlightPage = pageToRun
+                val isPrefetchLambda: () -> Boolean = {
+                    val cur = currentDemand.get()
+                    cur == null || cur.chapterKey != demand.chapterKey || cur.visiblePage != pageToRun
+                }
+                // Do NOT display prefetchingPage before processPage actually enters Stages.gate!
+                // MangaTranslator sets prefetchingPage + live stage once execution genuinely starts.
+                onState(demand.chapterKey, demand.visiblePage, pageToRun, null)
+
+                val job = scope.launch {
+                    processPage(demand.chapterKey, pageToRun, demand.language, demand.profile, isPrefetchLambda)
+                }
+                synchronized(lock) { pageJob = job }
+                var failedFatal = false
+                try {
+                    job.join()
+                } finally {
+                    synchronized(lock) {
+                        if (pageJob === job) pageJob = null
+                    }
+                    inFlightPage = null
+                    inFlightChapter = null
+                }
+                if (job.isCancelled && currentDemand.get() == demand) {
+                    failedFatal = true
+                } else if (currentDemand.get() == demand) {
+                    val nowReady = runCatching {
+                        isReady(demand.chapterKey, pageToRun, demand.language, demand.profile)
+                    }.getOrDefault(false)
+                    if (!nowReady) {
+                        if (pageToRun == demand.visiblePage) {
+                            // Foreground page failed: wait for retry or swipe instead of tight-looping.
+                            failedFatal = true
+                        } else {
+                            // Background prefetch page failed: mark failed for this window so loop can still try N+2
+                            // without hanging, and automatically retry if the user navigates onto it!
+                            failedPrefetchPages.add(pageToRun)
+                        }
+                    }
+                }
+                if (failedFatal) {
+                    failedFatalDemand = demand
+                    pendingWork = false
+                    onForegroundDemand(false)
+                    onState(demand.chapterKey, demand.visiblePage, null, null)
+                    wakeup.receive()
+                }
             }
-            if (failedFatal) {
-                onForegroundDemand(false)
-                onState(demand.chapterKey, demand.visiblePage, null, null)
-                wakeup.receive()
-            }
+        } finally {
+            inFlightPage = null
+            inFlightChapter = null
+            pendingWork = false
+            onForegroundDemand(false)
         }
     }
 }
@@ -320,21 +468,48 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
     val models = ModelManager(app, client)
 
     private val lifecycleScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val idleLock = Any()
     private var idleJob: Job? = null
+    private var idleGeneration: Long = 0L
 
     @Volatile private var warmEngine: LlmEngine? = null
     @Volatile private var warmProfile: String? = null
     @Volatile private var readerEngineActive = false
+    @Volatile private var readerOpen = false
+    @Volatile private var powerMode: PowerMode = PowerMode.FOREGROUND
     @Volatile private var inFlightPageIndex: Int = -1
     @Volatile private var inFlightStatus: TranslationStatus? = null
+    private val memoryPressureAborted = AtomicBoolean(false)
 
-    private val lifecycleGuard: LifecycleUnloadGuard = LifecycleUnloadGuard {
-        idleJob?.cancel()
-        idleJob = null
+    private fun detectInitiallyInBackground(): Boolean = runCatching {
+        !ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+    }.getOrDefault(true)
+
+    private val lifecycleGuard: LifecycleUnloadGuard = LifecycleUnloadGuard(
+        initialInBackground = detectInitiallyInBackground()
+    ) {
+        cancelIdleUnload()
         warmEngine?.cancel()
         lifecycleScope.launch {
             Stages.exclusive {
                 if (lifecycleGuard.shouldUnloadNow()) {
+                    unloadWarmLocked()
+                }
+            }
+        }
+    }
+
+    init {
+        if (lifecycleGuard.isAppInBackground) {
+            powerMode = PowerMode.BACKGROUND_ECO
+            Onnx.backgroundEco = true
+        }
+        models.onBeforeDelete = { id ->
+            if (warmProfile == id) {
+                warmEngine?.cancel()
+            }
+            Stages.exclusive {
+                if (warmProfile == id) {
                     unloadWarmLocked()
                 }
             }
@@ -423,13 +598,82 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
         }
     }
 
-    /** Only keep warm LLM resident during 1-page Reader OCR when BOTH total >= 10 GB AND free >= 4.5 GB. */
-    private fun canCoexistOcrAndLlm(): Boolean {
+    /** True when the warm LLM and transient ONNX OCR (~250–400 MB peak, arena disabled) can safely coexist in RAM. */
+    fun canCoexistOcrAndLlm(): Boolean {
         val am = app.getSystemService(ActivityManager::class.java) ?: return false
         val info = ActivityManager.MemoryInfo()
         am.getMemoryInfo(info)
-        return info.totalMem >= 10L * 1024L * 1024L * 1024L &&
-            info.availMem >= 4500L * 1024L * 1024L
+        if (info.lowMemory) return false
+        val totalGb = info.totalMem / (1024L * 1024L * 1024L)
+        val minAvailMb = if (totalGb >= 8L) 1200L else 1400L
+        return info.availMem >= minAvailMb * 1024L * 1024L
+    }
+
+    fun hasWarmEngine(): Boolean = warmEngine?.isLoaded == true
+
+    /**
+     * True iff [language] is non-Russian and the required ONNX OCR models are already installed on disk
+     * (`detector`, plus `mangaocr` for Japanese) — never triggers any network download.
+     */
+    fun canAutoOcr(language: String): Boolean {
+        val lang = language.lowercase().substringBefore('-')
+        if (lang == "ru") return false
+        if (lang !in listOf("en", "ko", "zh", "ja")) return false
+        if (!models.isInstalled("detector")) return false
+        if (lang == "ja" && !models.isInstalled("mangaocr")) return false
+        return true
+    }
+
+    /** Dynamically adjust native LLM / ONNX thread counts & OS thread priority for foreground vs background eco mode. */
+    fun setPowerMode(mode: PowerMode) {
+        powerMode = mode
+        Onnx.backgroundEco = (mode == PowerMode.BACKGROUND_ECO)
+        warmEngine?.setPowerMode(mode)
+    }
+
+    private fun cancelIdleUnload() {
+        synchronized(idleLock) {
+            idleGeneration++
+            idleJob?.cancel()
+            idleJob = null
+        }
+    }
+
+    private suspend fun unloadWarmSynchronouslyIfDue() {
+        cancelIdleUnload()
+        withContext(NonCancellable + Dispatchers.IO) {
+            Stages.exclusive {
+                if (lifecycleGuard.shouldUnloadNow()) {
+                    unloadWarmLocked()
+                }
+            }
+        }
+    }
+
+    private fun computeEcoCooldownMs(): Long {
+        if (Build.VERSION.SDK_INT < 29) return 350L
+        val pm = runCatching { app.getSystemService(PowerManager::class.java) }.getOrNull() ?: return 350L
+        return when (runCatching { pm.currentThermalStatus }.getOrDefault(PowerManager.THERMAL_STATUS_NONE)) {
+            PowerManager.THERMAL_STATUS_NONE -> 350L
+            PowerManager.THERMAL_STATUS_LIGHT -> 600L
+            PowerManager.THERMAL_STATUS_MODERATE -> 1_500L
+            PowerManager.THERMAL_STATUS_SEVERE -> 3_500L
+            else -> -1L // CRITICAL / EMERGENCY / SHUTDOWN
+        }
+    }
+
+    /** Adaptive inter-page cooldown in BACKGROUND_ECO so the device stays responsive and cool while user uses other apps. */
+    private suspend fun paceForBackgroundEco() {
+        if (powerMode != PowerMode.BACKGROUND_ECO) return
+        val delayMs = computeEcoCooldownMs()
+        if (delayMs < 0L) {
+            delay(5_000L)
+            if (powerMode == PowerMode.BACKGROUND_ECO && computeEcoCooldownMs() < 0L) {
+                throw MemoryPressureException("Устройство перегрелось — фоновый перевод временно приостановлен")
+            }
+            return
+        }
+        if (delayMs > 0L) delay(delayMs)
     }
 
     /** Cancel native decode ONLY when the Reader itself is actively using the engine (never kill background workers!). */
@@ -444,64 +688,150 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
         warmEngine?.cancel()
     }
 
-    /** Lifecycle hook: app moved to foreground (ProcessLifecycleOwner ON_START). */
+    /** Lifecycle hook: app moved to foreground (ProcessLifecycleOwner ON_START / Activity onResume). */
     fun onAppForeground() {
+        memoryPressureAborted.set(false)
         lifecycleGuard.onAppForeground()
+        setPowerMode(PowerMode.FOREGROUND)
     }
 
     /**
      * Lifecycle hook: app moved to background (ON_STOP / TRIM_MEMORY_UI_HIDDEN).
-     * Protects active background chapter workers from being cancelled/unloaded mid-chapter;
-     * reclaims RAM immediately when idle or under urgent memory pressure.
+     * Switches to BACKGROUND_ECO, protects active background chapter workers / Option B Reader handoff,
+     * and reclaims RAM immediately when idle.
      */
     fun onAppBackground(urgent: Boolean = false) {
+        setPowerMode(PowerMode.BACKGROUND_ECO)
         lifecycleGuard.onAppBackground(urgent)
+    }
+
+    /**
+     * OS memory pressure callback (onTrimMemory / onLowMemory), strictly decoupled from [onAppBackground]:
+     * - NEVER flips `appInBackground = true` on foreground `TRIM_MEMORY_RUNNING_CRITICAL`.
+     * - Always trims transient KV caches (e.g. LiteRT cloned prefix) first.
+     * - While a background worker / Option B handoff is active, aborts via retryable [MemoryPressureException]
+     *   ONLY on `TRIM_MEMORY_COMPLETE` / `onLowMemory()`; `TRIM_MEMORY_RUNNING_CRITICAL` and `TRIM_MEMORY_MODERATE`
+     *   only trim transient KV caches while active and unload only when idle.
+     */
+    @Suppress("DEPRECATION")
+    fun onMemoryPressure(level: Int) {
+        val isComplete = level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE
+        val isRunningCritical = level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+        val isModerateOrHigher = level >= ComponentCallbacks2.TRIM_MEMORY_MODERATE
+        warmEngine?.let { engine ->
+            lifecycleScope.launch { runCatching { engine.trimTransientMemory() } }
+        }
+        if (lifecycleGuard.hasActiveWorker) {
+            if (isComplete) {
+                Log.w(TAG, "[MEMORY_PRESSURE] complete/lowMemory level=$level while worker active -> aborting with MemoryPressureException")
+                memoryPressureAborted.set(true)
+                lifecycleGuard.onMemoryPressure(urgentAbortWorker = true)
+            } else {
+                Log.i(TAG, "[MEMORY_PRESSURE] non-complete level=$level while worker active -> trimmed transient KV only")
+            }
+            return
+        }
+        if (isComplete || isRunningCritical || isModerateOrHigher) {
+            if (readerEngineActive && !isComplete) {
+                Log.w(TAG, "[MEMORY_PRESSURE] level=$level during active Reader decode -> trimmed transient KV only")
+                return
+            }
+            if (readerEngineActive && isComplete) {
+                Log.w(TAG, "[MEMORY_PRESSURE] complete/lowMemory level=$level during active Reader decode -> aborting with MemoryPressureException")
+                memoryPressureAborted.set(true)
+                lifecycleGuard.onMemoryPressure(urgentAbortWorker = true)
+                return
+            }
+            Log.w(TAG, "[MEMORY_PRESSURE] level=$level idle -> unloading warm LLM")
+            lifecycleGuard.onMemoryPressure(urgentAbortWorker = false, unloadIfIdle = true)
+        }
+    }
+
+    /** Called when Reader enters composition so idle timer uses full foreground timeout. */
+    fun onReaderOpened() {
+        readerOpen = true
+        cancelIdleUnload()
     }
 
     /** Called when Reader closes: never kills an active background chapter worker. */
     fun onReaderClosed() {
+        readerOpen = false
         cancelReaderActive()
         if (!lifecycleGuard.hasActiveWorker) {
-            scheduleIdleUnload(15_000L)
-        }
-    }
-
-    /** Wrap a background chapter worker so ON_STOP/TRIM_MEMORY_UI_HIDDEN never kills it mid-chapter. */
-    suspend fun <R> runAsBackgroundWorker(block: suspend () -> R): R {
-        idleJob?.cancel()
-        idleJob = null
-        lifecycleGuard.enterWorker()
-        return try {
-            block()
-        } finally {
-            val unloadedForBackground = lifecycleGuard.exitWorker()
-            if (!unloadedForBackground && warmEngine != null) {
-                scheduleIdleUnload(IDLE_UNLOAD_MS)
+            if (lifecycleGuard.isAppInBackground) {
+                lifecycleGuard.onAppBackground(urgent = false)
+            } else {
+                scheduleIdleUnload(READER_CLOSED_UNLOAD_MS)
             }
         }
     }
 
-    /** Unload warm LLM asynchronously (respects active background workers unless forced). */
-    fun requestUnload() {
-        lifecycleGuard.onAppBackground(urgent = false)
+    /** Enter Option B background handoff when minimizing from Reader with pending N..N+2 translation. */
+    fun enterBackgroundHandoff() {
+        cancelIdleUnload()
+        setPowerMode(PowerMode.BACKGROUND_ECO)
+        lifecycleGuard.enterWorker()
     }
 
-    /** Unload warm LLM after an idle delay (e.g. 90s idle or 15s after leaving Reader). */
+    /** Exit Option B background handoff and SYNCHRONOUSLY unload warm LLM before stopping ForegroundService. */
+    suspend fun exitBackgroundHandoffAndUnloadIfIdle() {
+        val shouldUnload = lifecycleGuard.exitWorker(invokeCallback = false)
+        if (shouldUnload) {
+            unloadWarmSynchronouslyIfDue()
+        } else if (warmEngine != null && !lifecycleGuard.hasActiveWorker) {
+            scheduleIdleUnload(if (readerOpen) IDLE_UNLOAD_MS else READER_CLOSED_UNLOAD_MS)
+        }
+    }
+
+    /**
+     * Wrap a background chapter worker so ON_STOP/TRIM_MEMORY_UI_HIDDEN never kills it mid-chapter,
+     * and SYNCHRONOUSLY unload warm LLM inside NonCancellable before returning and stopping FGS.
+     */
+    suspend fun <R> runAsBackgroundWorker(block: suspend () -> R): R {
+        cancelIdleUnload()
+        lifecycleGuard.enterWorker()
+        if (lifecycleGuard.isAppInBackground) {
+            setPowerMode(PowerMode.BACKGROUND_ECO)
+        }
+        return try {
+            block()
+        } finally {
+            val shouldUnload = lifecycleGuard.exitWorker(invokeCallback = false)
+            if (shouldUnload) {
+                unloadWarmSynchronouslyIfDue()
+            } else if (warmEngine != null && !lifecycleGuard.hasActiveWorker) {
+                scheduleIdleUnload(if (readerOpen) IDLE_UNLOAD_MS else READER_CLOSED_UNLOAD_MS)
+            }
+        }
+    }
+
+    /** Unload warm LLM asynchronously if idle (never corrupts appInBackground). */
+    fun requestUnload() {
+        lifecycleGuard.onMemoryPressure(urgentAbortWorker = false, unloadIfIdle = true)
+    }
+
+    /** Unload warm LLM after an idle delay (e.g. 90s idle in Reader or 15s after leaving Reader). */
     fun scheduleIdleUnload(delayMs: Long = IDLE_UNLOAD_MS) {
         if (lifecycleGuard.hasActiveWorker) return
-        idleJob?.cancel()
-        idleJob = lifecycleScope.launch {
-            delay(delayMs)
-            if (!lifecycleGuard.hasActiveWorker) {
-                Stages.exclusive { unloadWarmLocked() }
+        val targetDelay = if (!readerOpen && delayMs > READER_CLOSED_UNLOAD_MS) READER_CLOSED_UNLOAD_MS else delayMs
+        synchronized(idleLock) {
+            idleJob?.cancel()
+            val gen = ++idleGeneration
+            idleJob = lifecycleScope.launch {
+                delay(targetDelay)
+                Stages.exclusive {
+                    val stillCurrent = synchronized(idleLock) { idleGeneration == gen }
+                    if (stillCurrent && !lifecycleGuard.hasActiveWorker && !readerEngineActive) {
+                        unloadWarmLocked()
+                    }
+                }
             }
         }
     }
 
     /** Explicit suspend unload (e.g. manual cleanup). */
     suspend fun unloadWarm() = withContext(Dispatchers.IO) {
-        idleJob?.cancel()
-        idleJob = null
+        cancelIdleUnload()
         Stages.exclusive { unloadWarmLocked() }
     }
 
@@ -514,15 +844,17 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
         warmProfile = null
         _activeBackend.value = null
         _loadedProfile.value = null
+        lifecycleGuard.clearUrgentUnload()
     }
 
     private fun shortBackend(kind: BackendKind?, spec: AiModelSpec): String = when (kind) {
+        BackendKind.LLAMA_VULKAN -> "Vulkan GPU"
         BackendKind.LLAMA_OPENCL -> "OpenCL GPU"
         BackendKind.LLAMA_CPU -> "CPU"
         BackendKind.LITERT_NPU -> "NPU"
         BackendKind.LITERT_GPU -> "GPU"
         BackendKind.LITERT_CPU -> "CPU"
-        null -> if (spec.isLiteRt) "LiteRT" else "CPU"
+        null -> if (spec.isLiteRt) "LiteRT" else "GPU/CPU"
     }
 
     private fun formatError(e: Throwable, profile: String): Pair<String, String> {
@@ -530,6 +862,9 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
         return when {
             e is ModelNotInstalledException ->
                 "Модель не скачана" to "Скачай «${e.modelName}» или выбери другую модель."
+            e is MemoryPressureException ->
+                "Не хватило оперативной памяти" to (e.message?.takeIf { it.isNotBlank() }
+                    ?: "Закрой тяжёлые приложения или выбери более лёгкую модель (Hy-MT3 1.8B).")
             e is OutOfMemoryError || raw.contains("memory", true) || raw.contains("OOM", true) || raw.contains("allocate", true) ->
                 "Не хватило оперативной памяти" to "Закрой тяжёлые приложения или выбери более лёгкую модель (Hy-MT3 1.8B)."
             raw.contains("OpenCL", true) || raw.contains("GPU", true) ->
@@ -567,6 +902,7 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
         val path = modelFile.path
         val existing = warmEngine
         if (existing != null && warmProfile == profile && existing.loadedModelPath == path && existing.isLoaded) {
+            existing.setPowerMode(powerMode)
             Log.i(TAG, "[TRANSLATOR_REUSE] profile=$profile backend=${existing.activeBackend}")
             return existing to bundle.spec
         }
@@ -584,6 +920,7 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
         } else null
         unloadWarmLocked()
         val created = LlmEngineFactory.create(path, app)
+        created.setPowerMode(powerMode)
         try {
             runInterruptible {
                 created.load(path, nCtx = DEFAULT_CTX, preferGpu = true, onProgress = loadListener)
@@ -628,14 +965,20 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
             emitMissingOrPartialModelStatus(resolvedProfile, pageIndex)
             throw ModelNotInstalledException(resolvedProfile, spec.name, spec.bytes)
         }
-        idleJob?.cancel()
+        cancelIdleUnload()
         try {
             val result = Stages.process(
                 cached = cached,
                 language = lang,
                 profile = resolvedProfile,
                 loadCached = loadCached,
-                beforeOcr = { if (!canCoexistOcrAndLlm()) unloadWarmLocked() },
+                beforeOcr = {
+                    if (canCoexistOcrAndLlm()) {
+                        warmEngine?.trimTransientMemory()
+                    } else {
+                        unloadWarmLocked()
+                    }
+                },
                 open = {
                     _status.value = TranslationStatus.DetectingText(pageIndex)
                     val detector = models.requireFiles("detector", autoDownload = true)
@@ -659,6 +1002,12 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
             _status.value = TranslationStatus.Done(result.bubbles.size, fromCache = false, pageIndex = pageIndex)
             result
         } catch (e: CancellationException) {
+            if (memoryPressureAborted.compareAndSet(true, false)) {
+                val mp = MemoryPressureException()
+                val (title, msg) = formatError(mp, resolvedProfile)
+                _status.value = TranslationStatus.Error(title, msg, resolvedProfile, pageIndex)
+                throw mp
+            }
             throw e
         } catch (e: ModelNotInstalledException) {
             emitMissingOrPartialModelStatus(e.profileId, pageIndex)
@@ -704,7 +1053,7 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
             throw ModelNotInstalledException(resolvedProfile, spec.name, spec.bytes)
         }
 
-        idleJob?.cancel()
+        cancelIdleUnload()
         _prefetch.update {
             it.copy(
                 chapterKey = chapterKey,
@@ -720,7 +1069,13 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
                 items = pages,
                 language = lang,
                 loadCached = { loadCached(it.index) },
-                beforeOcr = { if (!canCoexistOcrAndLlm()) unloadWarmLocked() },
+                beforeOcr = {
+                    if (canCoexistOcrAndLlm()) {
+                        warmEngine?.trimTransientMemory()
+                    } else {
+                        unloadWarmLocked()
+                    }
+                },
                 open = {
                     _status.value = TranslationStatus.DetectingText(focusPage)
                     val detector = models.requireFiles("detector", autoDownload = true)
@@ -748,6 +1103,7 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
 
             // Pass 2: Translate each page in order (focus page FIRST, then lookahead N+1, N+2).
             if (resolvedProfile == "fast") {
+                if (warmEngine != null) Stages.exclusive { unloadWarmLocked() }
                 translateBurstFast(pages, lang, resolvedProfile, focusPage, loadCached, save, onPageDone)
             } else {
                 for (item in pages) {
@@ -779,6 +1135,12 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
             }
             _status.value = TranslationStatus.Idle
         } catch (e: CancellationException) {
+            if (memoryPressureAborted.compareAndSet(true, false)) {
+                val mp = MemoryPressureException()
+                val (title, msg) = formatError(mp, resolvedProfile)
+                _status.value = TranslationStatus.Error(title, msg, resolvedProfile, focusPage)
+                throw mp
+            }
             throw e
         } catch (e: ModelNotInstalledException) {
             emitMissingOrPartialModelStatus(e.profileId, focusPage)
@@ -823,7 +1185,7 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
             if (!isPrefetchNow()) emitMissingOrPartialModelStatus(resolvedProfile, pageIndex)
             throw ModelNotInstalledException(resolvedProfile, spec.name, spec.bytes)
         }
-        idleJob?.cancel()
+        cancelIdleUnload()
         var pageStartedAtMs = 0L
         val runBody: suspend () -> TranslatedPage = {
             Stages.process(
@@ -889,8 +1251,22 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
             if (!isPrefetchNow()) {
                 _status.value = TranslationStatus.Done(result.bubbles.size, fromCache = false, pageIndex = pageIndex)
             }
+            paceForBackgroundEco()
             result
         } catch (e: CancellationException) {
+            if (memoryPressureAborted.compareAndSet(true, false)) {
+                val mp = MemoryPressureException()
+                if (!isPrefetchNow()) {
+                    val (title, msg) = formatError(mp, resolvedProfile)
+                    _status.value = TranslationStatus.Error(title, msg, resolvedProfile, pageIndex)
+                }
+                throw mp
+            }
+            if (!isPrefetchNow()) {
+                _status.update { cur ->
+                    if (cur is TranslationStatus.Done || cur is TranslationStatus.Error) cur else TranslationStatus.Idle
+                }
+            }
             throw e
         } catch (e: ModelNotInstalledException) {
             if (!isPrefetchNow()) emitMissingOrPartialModelStatus(e.profileId, pageIndex)
@@ -910,14 +1286,19 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
                 if (it.prefetchingPage == pageIndex) it.copy(prefetchingPage = null, prefetchStage = "") else it
             }
             if (warmEngine != null && !lifecycleGuard.hasActiveWorker) {
-                scheduleIdleUnload(IDLE_UNLOAD_MS)
+                if (lifecycleGuard.isAppInBackground) {
+                    lifecycleGuard.onAppBackground(urgent = false)
+                } else {
+                    scheduleIdleUnload(if (readerOpen) IDLE_UNLOAD_MS else READER_CLOSED_UNLOAD_MS)
+                }
             }
         }
     }
 
     /**
-     * Pass 1 of 2-pass chapter worker: OCR a batch of extracted pages using ONE Detector + ONE OCR session.
-     * Always unloads any warm LLM first so multi-page chapter OCR never stacks ONNX buffers on top of a 3–5 GB LLM.
+     * Pass 1 of 2-pass chapter worker / Reader pre-OCR batch: OCR pages using ONE Detector + ONE OCR session.
+     * Preserves any warm LLM when [canCoexistOcrAndLlm] allows (trimming transient KV caches only);
+     * unloads warm LLM only on tight-RAM devices.
      */
     suspend fun ocrBatch(
         pages: List<BurstPage>,
@@ -928,11 +1309,18 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
         if (pages.isEmpty()) return@withContext
         val lang = language.lowercase().substringBefore('-')
         if (lang == "ru") return@withContext
+        if (memoryPressureAborted.compareAndSet(true, false)) throw MemoryPressureException()
         Stages.burstOcr(
             items = pages,
             language = lang,
             loadCached = { loadCached(it.index) },
-            beforeOcr = { unloadWarmLocked() },
+            beforeOcr = {
+                if (canCoexistOcrAndLlm()) {
+                    warmEngine?.trimTransientMemory()
+                } else {
+                    unloadWarmLocked()
+                }
+            },
             open = {
                 val detector = models.requireFiles("detector", autoDownload = true)
                 val japanese = if (lang == "ja") models.requireFiles("mangaocr", autoDownload = true) else null
@@ -967,15 +1355,17 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
         val resolvedProfile = normalizeProfile(profile)
         if (lang == "ru") return@withContext
         ensureTranslatorReadyForWorker(resolvedProfile)
-        idleJob?.cancel()
+        cancelIdleUnload()
         if (resolvedProfile == "fast") {
+            if (warmEngine != null) Stages.exclusive { unloadWarmLocked() }
             val options = TranslatorOptions.Builder()
                 .setSourceLanguage(requireNotNull(TranslateLanguage.fromLanguageTag(lang)))
                 .setTargetLanguage(TranslateLanguage.RUSSIAN)
                 .build()
             Translation.getClient(options).use { client ->
                 client.downloadModelIfNeeded(DownloadConditions.Builder().build()).await()
-                for (idx in pageIndices) {
+                for ((pos, idx) in pageIndices.withIndex()) {
+                    if (memoryPressureAborted.compareAndSet(true, false)) throw MemoryPressureException()
                     Stages.yieldToForegroundIfWaiting()
                     val result = Stages.translateCached(
                         language = lang,
@@ -984,11 +1374,15 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
                         translate = { page -> translatePageWithMlKit(client, page) },
                         save = { save(idx, it) }
                     )
-                    if (result != null) onPageDone(idx, result)
+                    if (result != null) {
+                        onPageDone(idx, result)
+                        if (pos < pageIndices.lastIndex) paceForBackgroundEco()
+                    }
                 }
             }
         } else {
-            for (idx in pageIndices) {
+            for ((pos, idx) in pageIndices.withIndex()) {
+                if (memoryPressureAborted.compareAndSet(true, false)) throw MemoryPressureException()
                 Stages.yieldToForegroundIfWaiting()
                 val result = Stages.translateCached(
                     language = lang,
@@ -1007,7 +1401,10 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
                     },
                     save = { save(idx, it) }
                 )
-                if (result != null) onPageDone(idx, result)
+                if (result != null) {
+                    onPageDone(idx, result)
+                    if (pos < pageIndices.lastIndex) paceForBackgroundEco()
+                }
             }
         }
     }
@@ -1036,6 +1433,7 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
         startedAtMs: Long = System.currentTimeMillis()
     ): List<SpeechBubble> = when (profile) {
         "fast" -> {
+            if (warmEngine != null) unloadWarmLocked()
             if (pageIndex >= 0) {
                 reportReaderStage(
                     pageIndex, isPrefetchNow,
@@ -1080,6 +1478,7 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
         autoDownload: Boolean,
         startedAtMs: Long = System.currentTimeMillis()
     ): List<SpeechBubble> {
+        if (memoryPressureAborted.compareAndSet(true, false)) throw MemoryPressureException()
         val (engine, spec) = ensureWarmEngine(profile, if (isPrefetchNow()) -1 else pageIndex, autoDownload)
         val backendStr = shortBackend(engine.activeBackend, spec)
         if (pageIndex >= 0) {
@@ -1254,6 +1653,11 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
                         )
                     }
                 }.also { completed.set(true) }
+            } catch (e: CancellationException) {
+                if (memoryPressureAborted.compareAndSet(true, false)) {
+                    throw MemoryPressureException()
+                }
+                throw e
             } finally {
                 watcher.cancel()
             }
@@ -1329,5 +1733,6 @@ class MangaTranslator(context: Context, client: OkHttpClient) {
         private const val TAG = "KomaTranslator"
         private const val DEFAULT_CTX = 2048
         private const val IDLE_UNLOAD_MS = 90_000L
+        private const val READER_CLOSED_UNLOAD_MS = 15_000L
     }
 }

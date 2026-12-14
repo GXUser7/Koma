@@ -81,6 +81,7 @@ fun Details(m: Manga) {
 private fun ChapterList(m: Manga) {
     val model = vm
     val ops = actions.current
+    val ctx = LocalContext.current
     val saved by remember(m.key) { model.dao.observe(m.key) }.collectAsStateWithLifecycle(null)
     val book = saved ?: LibraryItem(m)
     val chapters by remember(m.key) { model.dao.chapters(m.key) }.collectAsStateWithLifecycle(emptyList())
@@ -101,6 +102,11 @@ private fun ChapterList(m: Manga) {
     var deleting by remember { mutableStateOf<Chapter?>(null) }
     var expanded by rememberSaveable { mutableStateOf(false) }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    fun requestNotificationsIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 33 && !ctx.hasNotificationPermission()) {
+            permission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
     val local = m.sourceId == "local"
     LazyColumn(Modifier.fillMaxSize().safeDrawingPadding(), contentPadding = PaddingValues(16.dp,12.dp,16.dp,42.dp)) {
         item {
@@ -128,7 +134,7 @@ private fun ChapterList(m: Manga) {
                         leadingIcon = if (value == selected) ({ Symbol(R.drawable.ic_check, size = 15) }) else null)
                 }
             }
-            if (read != null) ReadButton(book, read, entries)
+            if (read != null) ReadButton(book, read, entries, ::requestNotificationsIfNeeded)
             if (busy) LinearWavyProgressIndicator(Modifier.fillMaxWidth().padding(vertical = 6.dp))
             if (error != null) Notice(error!!, model::retryDetails)
             Spacer(Modifier.height(10.dp))
@@ -140,10 +146,13 @@ private fun ChapterList(m: Manga) {
                 val next = when (indices[index]) {
                     0 -> book.copy(inLibrary = !book.inLibrary)
                     1 -> {
-                        if (!book.follow && Build.VERSION.SDK_INT >= 33) permission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        if (!book.follow) requestNotificationsIfNeeded()
                         book.copy(follow = !book.follow, inLibrary = !book.follow || book.inLibrary)
                     }
-                    else -> book.copy(autoRu = !book.autoRu)
+                    else -> {
+                        if (!book.autoRu) requestNotificationsIfNeeded()
+                        book.copy(autoRu = !book.autoRu)
+                    }
                 }
                 model.action { model.dao.save(next) }
             }
@@ -183,6 +192,7 @@ private fun ChapterList(m: Manga) {
                     task != null -> TaskControl(task)
                     entry.downloaded && !ch.language.equals("ru", true) -> Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Square(R.drawable.ic_translate, "Предперевести главу") {
+                            requestNotificationsIfNeeded()
                             model.action {
                                 model.storage.enqueue(ch, translate = true, now = true)
                                 model.message("Предперевод ${ch.caption()} в очереди")
@@ -192,7 +202,8 @@ private fun ChapterList(m: Manga) {
                     }
                     entry.downloaded -> Square(R.drawable.ic_delete, "Удалить с устройства") { deleting = ch }
                     else -> Square(R.drawable.ic_download, if (book.autoRu && !ch.language.equals("ru", true)) "Скачать и перевести" else "Скачать") {
-                        model.action { model.storage.enqueue(ch, book.autoRu) }
+                        if (book.autoRu && !ch.language.equals("ru", true)) requestNotificationsIfNeeded()
+                        model.action { model.storage.enqueue(ch, translate = book.autoRu, now = true) }
                     }
                 }
             }
@@ -214,7 +225,12 @@ private fun ChapterList(m: Manga) {
 
 @Suppress("DEPRECATION")
 @Composable
-private fun ReadButton(book: LibraryItem, next: ChapterItem, entries: List<ChapterItem>) {
+private fun ReadButton(
+    book: LibraryItem,
+    next: ChapterItem,
+    entries: List<ChapterItem>,
+    onRequestNotifications: () -> Unit
+) {
     val model = vm
     val ops = actions.current
     var menu by remember { mutableStateOf(false) }
@@ -239,6 +255,7 @@ private fun ReadButton(book: LibraryItem, next: ChapterItem, entries: List<Chapt
                     val count = when (batch.size) { 1 -> "1 главу"; 5 -> "5 глав"; else -> "${batch.size} главы" }
                     DropdownMenuItem({ Text("Скачать и предперевести $count") }, {
                         menu = false
+                        onRequestNotifications()
                         model.action {
                             batch.forEach { model.storage.enqueue(it.chapter, translate = true, now = true) }
                             model.message("Предперевод ($count) поставлен в очередь")
@@ -250,6 +267,7 @@ private fun ReadButton(book: LibraryItem, next: ChapterItem, entries: List<Chapt
                     })
                 } else DropdownMenuItem({ Text("Предперевести всю главу на RU") }, {
                     menu = false
+                    onRequestNotifications()
                     model.action {
                         model.storage.enqueue(next.chapter, translate = true, now = true)
                         model.message("Предперевод главы поставлен в очередь")

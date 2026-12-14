@@ -2,8 +2,12 @@ package app.koma.reader.ml
 
 import java.io.File
 import java.nio.file.Files
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.yield
 import org.junit.Assert.*
@@ -928,6 +932,156 @@ class PipelineTest {
             assertEquals(0L, ModelManager.pruneRemovedModels(tempRoot))
         } finally {
             tempRoot.deleteRecursively()
+        }
+    }
+
+    @Test fun lifecycleGuardHeadlessDefaultOptionBHandoffAndDecoupledMemoryPressure() {
+        // 1. Headless cold-start defaults to appInBackground=true so finishing a worker unloads immediately.
+        var unloads = 0
+        val headless = LifecycleUnloadGuard { unloads++ }
+        assertTrue(headless.isAppInBackground)
+        headless.enterWorker()
+        assertFalse(headless.shouldUnloadNow())
+        assertTrue(headless.exitWorker(invokeCallback = false))
+        assertTrue(headless.shouldUnloadNow())
+        assertEquals("invokeCallback=false lets caller unload synchronously", 0, unloads)
+
+        // 2. Option B handoff: enterWorker -> background -> exitWorker triggers immediate unload;
+        //    if user returns to foreground BEFORE exitWorker, model stays warm.
+        val guard = LifecycleUnloadGuard(initialInBackground = false) { unloads++ }
+        assertFalse(guard.isAppInBackground)
+        guard.enterWorker() // enterBackgroundHandoff()
+        assertFalse(guard.onAppBackground(urgent = false))
+        assertTrue(guard.isAppInBackground)
+        assertEquals(0, unloads)
+        assertTrue(guard.exitWorker(invokeCallback = false))
+        assertTrue(guard.shouldUnloadNow())
+
+        // Foreground bounce before handoff exit keeps warm model resident.
+        guard.onAppForeground()
+        assertFalse(guard.isAppInBackground)
+        guard.enterWorker()
+        assertFalse(guard.onAppBackground(urgent = false))
+        guard.onAppForeground() // user returned before handoff completed
+        assertFalse(guard.exitWorker(invokeCallback = false))
+        assertFalse(guard.shouldUnloadNow())
+
+        // 3. onMemoryPressure (e.g. foreground TRIM_MEMORY_RUNNING_CRITICAL) MUST NEVER flip appInBackground!
+        assertFalse(guard.isAppInBackground)
+        assertTrue(guard.onMemoryPressure(urgentAbortWorker = false, unloadIfIdle = true))
+        assertFalse("Memory pressure must never corrupt appInBackground", guard.isAppInBackground)
+        assertTrue(guard.shouldUnloadNow())
+        guard.clearUrgentUnload()
+        assertFalse(guard.shouldUnloadNow())
+
+        // Active worker under non-critical pressure is NOT aborted; critical pressure aborts without flipping background.
+        guard.enterWorker()
+        assertFalse(guard.onMemoryPressure(urgentAbortWorker = false, unloadIfIdle = true))
+        assertFalse(guard.isAppInBackground)
+        assertTrue(guard.onMemoryPressure(urgentAbortWorker = true))
+        assertFalse("Critical memory pressure must never corrupt appInBackground", guard.isAppInBackground)
+        assertTrue(guard.shouldUnloadNow())
+        guard.clearUrgentUnload()
+        assertFalse(guard.exitWorker(invokeCallback = false))
+    }
+
+    @Test fun readerPrefetchHasPendingWorkPreOcrBatchResumeAndCancelCleanup() = runBlocking {
+        val ready = mutableSetOf<Int>()
+        val preOcrCalls = mutableListOf<List<Int>>()
+        val translatedOrder = mutableListOf<Int>()
+        val allReadySignal = CompletableDeferred<Unit>()
+        var failPage0Once = true
+        val pausedAfterFatal = CompletableDeferred<Unit>()
+        var sawPage0Attempt = false
+
+        val core = ReaderPrefetchCore(
+            scope = this,
+            isReady = { _, p, _, _ -> p in ready },
+            processPage = { _, p, _, _, _ ->
+                if (p == 0 && failPage0Once) {
+                    failPage0Once = false
+                    sawPage0Attempt = true
+                    return@ReaderPrefetchCore // Simulate fatal foreground failure (page 0 not saved)
+                }
+                translatedOrder.add(p)
+                ready.add(p)
+            },
+            onState = { _, _, inFlight, _ ->
+                if (sawPage0Attempt && inFlight == null && ready.isEmpty()) {
+                    pausedAfterFatal.complete(Unit)
+                }
+            },
+            onAllReady = { allReadySignal.complete(Unit) },
+            preOcrWindow = { _, pageIndices, _ ->
+                preOcrCalls.add(pageIndices)
+            }
+        )
+
+        assertFalse(core.hasPendingWork())
+        core.request(ReaderPrefetchCore.Demand("ch", totalPages = 5, visiblePage = 0, language = "ja", profile = "litert_hymt3"))
+        assertTrue("Pending work must be synchronously true right after request()", core.hasPendingWork())
+
+        // Page 0 fails fatally -> preOcrWindow ran ONCE for [0, 1, 2], then loop parked with hasPendingWork == false.
+        pausedAfterFatal.await()
+        assertEquals(listOf(listOf(0, 1, 2)), preOcrCalls)
+        assertFalse("Fatal foreground failure must pause without claiming pending work", core.hasPendingWork())
+
+        // resumeIfNeeded() wakes parked loop and finishes [0, 1, 2] without re-running preOcrWindow!
+        core.resumeIfNeeded()
+        assertTrue(core.hasPendingWork())
+        allReadySignal.await()
+        assertFalse("hasPendingWork must be false once onAllReady fires", core.hasPendingWork())
+        assertEquals(listOf(0, 1, 2), translatedOrder)
+        assertEquals("preOcrWindow must be invoked once for the [0, 1, 2] batch", 1, preOcrCalls.size)
+        core.stop()
+
+        // Scope cancellation without stop() MUST still reset onForegroundDemand(false) in runLoop finally!
+        val fgStates = mutableListOf<Boolean>()
+        val entered = CompletableDeferred<Unit>()
+        val childScope = CoroutineScope(coroutineContext + Job())
+        val coreCancel = ReaderPrefetchCore(
+            scope = childScope,
+            isReady = { _, _, _, _ -> false },
+            processPage = { _, _, _, _, _ ->
+                entered.complete(Unit)
+                CompletableDeferred<Unit>().await()
+            },
+            onForegroundDemand = { fgStates.add(it) }
+        )
+        coreCancel.request(ReaderPrefetchCore.Demand("ch2", totalPages = 3, visiblePage = 0, language = "ja", profile = "litert_hymt3"))
+        entered.await()
+        assertEquals(true, fgStates.last())
+        childScope.cancel()
+        childScope.coroutineContext[Job]?.join()
+        assertEquals("runLoop finally must release foreground demand on cancellation", false, fgStates.last())
+    }
+
+    @Test fun batchRetryRethrowsCancellationAndMemoryPressureExceptions() {
+        assertThrows(CancellationException::class.java) {
+            Batch.translate(
+                bubbles = lines,
+                retryGenerate = { throw CancellationException("cancelled during retry") },
+                generate = {
+                    """[{"id":7,"ru":"Куда он делся?!"},{"id":19,"ru":"Кхм-кхм, кхм-кхм, кхм-кхм, кхм-кхм!..."}]"""
+                }
+            )
+        }
+        assertThrows(MemoryPressureException::class.java) {
+            Batch.translate(
+                bubbles = lines,
+                retryGenerate = { throw MemoryPressureException("low mem") },
+                generate = {
+                    """[{"id":7,"ru":"Куда он делся?!"},{"id":19,"ru":"Кхм-кхм, кхм-кхм, кхм-кхм, кхм-кхм!..."}]"""
+                }
+            )
+        }
+        assertThrows(CancellationException::class.java) {
+            Batch.translatePlamo3(
+                language = "ja",
+                bubbles = listOf(SpeechBubble(0, 0f, 0f, 1f, 1f, -1, "テスト"))
+            ) { _, sampling ->
+                if (sampling.seed == 1337) throw CancellationException("cancelled retry") else ""
+            }
         }
     }
 }

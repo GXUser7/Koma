@@ -286,12 +286,12 @@ internal val manifest: Map<String, Bundle> = listOf(
     Bundle(
         AiModelSpec(
             id = "hymt3",
-            name = "Hy-MT3 · 1.8B (CPU)",
+            name = "Hy-MT3 · 1.8B (GGUF)",
             bytes = 1_348_432_160L,
-            kind = "GGUF Q4_K_M · CPU",
+            kind = "GGUF Q4_K_M · GPU/CPU",
             minRamGb = 6.0,
             estRamGb = 1.6,
-            note = "Быстрый CPU для любых телефонов · 3.85/5 · 6+ ГБ",
+            note = "Vulkan GPU / CPU для любых телефонов · 3.85/5 · 6+ ГБ",
             isTranslator = true,
             family = ModelFamily.HYMT
         ),

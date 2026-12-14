@@ -558,9 +558,12 @@ class CatalogFilterTest {
         override suspend fun removeItem(key: String) = Unit
         override suspend fun recount(key: String) = Unit
         override fun tasks(): Flow<List<DownloadTask>> = emptyFlow()
+        override suspend fun taskList(): List<DownloadTask> = emptyList()
         override suspend fun task(key: String): DownloadTask? = null
         override suspend fun putTask(task: DownloadTask) = Unit
         override suspend fun advance(key: String, request: String, state: String, progress: Float, error: String?) = 0
+        override suspend fun resetActiveTasks(): Int = 0
+        override suspend fun resetTaskIfActive(key: String, request: String): Int = 0
         override suspend fun removeTask(key: String, request: String) = Unit
         override fun observeTranslation(chapterKey: String, page: Int): Flow<TranslatedPageEntity?> = flowOf(null)
         override suspend fun translation(chapterKey: String, page: Int): TranslatedPageEntity? = null
