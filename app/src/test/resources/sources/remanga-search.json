@@ -1,0 +1,45 @@
+{
+  "meta": {
+    "total_items": 5,
+    "total_pages": 2,
+    "page": 1
+  },
+  "results": [
+    {
+      "id": 50253,
+      "main_name": "Оглянись назад",
+      "secondary_name": "Look back",
+      "type": {
+        "id": 1,
+        "name": "Манга"
+      },
+      "status": {
+        "id": 1,
+        "name": "Закончен"
+      },
+      "translate_status": {
+        "id": 1,
+        "name": "Закончен"
+      },
+      "dir": "<17.06.2026>look-back",
+      "issue_year": 2021,
+      "avg_rating": "9.3",
+      "total_votes": 344,
+      "total_views": 948,
+      "count_bookmarks": 956,
+      "count_moments": 0,
+      "is_licensed": false,
+      "another_name": "ルックバック / 蓦然回首 / Оглянись / Look Back (FUJIMOTO Tatsuki) / Rukku Bakku / लूक ब्याक / Артқара / Artqara / Look Back (Kazé)",
+      "cover": {
+        "low": "/media/titles/look-back/cover_f4e44732.webp",
+        "mid": "/media/titles/look-back/cover_4b11edb5.webp",
+        "high": "/media/titles/look-back/cover_bdc5afad.webp"
+      },
+      "count_chapters": 1,
+      "is_yaoi": false,
+      "is_erotic": false,
+      "bookmark_type": null,
+      "is_forbidden": false
+    }
+  ]
+}

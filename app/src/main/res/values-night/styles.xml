@@ -1,0 +1,8 @@
+<resources>
+    <style name="KomaTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowActionBar">false</item>
+        <item name="android:windowBackground">?android:colorBackground</item>
+    </style>
+</resources>
+

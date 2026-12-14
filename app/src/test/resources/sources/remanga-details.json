@@ -1,0 +1,78 @@
+{
+  "id": 50253,
+  "secondary_name": "Look back",
+  "main_name": "Оглянись назад",
+  "age_limit": {
+    "id": 0,
+    "name": "Для всех"
+  },
+  "status": {
+    "id": 1,
+    "name": "Закончен"
+  },
+  "dir": "<17.06.2026>look-back",
+  "avg_rating": "9.3",
+  "cover": {
+    "low": "/media/titles/look-back/cover_f4e44732.webp",
+    "mid": "/media/titles/look-back/cover_4b11edb5.webp",
+    "high": "/media/titles/look-back/cover_bdc5afad.webp"
+  },
+  "genres": [
+    {
+      "id": 11,
+      "name": "Драма",
+      "dir": "drama"
+    },
+    {
+      "id": 19,
+      "name": "Мистика",
+      "dir": "mistika"
+    },
+    {
+      "id": 21,
+      "name": "Повседневность",
+      "dir": "povsednevnost"
+    },
+    {
+      "id": 24,
+      "name": "Психология",
+      "dir": "psihologija"
+    },
+    {
+      "id": 34,
+      "name": "Трагедия",
+      "dir": "tragedija"
+    },
+    {
+      "id": 39,
+      "name": "Школьники",
+      "dir": "shkolnajazhizn"
+    }
+  ],
+  "branches": [
+    {
+      "id": 29382,
+      "img": {},
+      "subscribed": false,
+      "total_votes": 343,
+      "count_chapters": 1,
+      "publishers": [
+        {
+          "id": 10510,
+          "name": "ReBots",
+          "cover": {
+            "mid": "publishers/rebots/cover_83b373065c7c47d4.webp",
+            "high": "publishers/rebots/cover_2f699dfe072949e0.webp"
+          },
+          "dir": "rebots",
+          "tagline": "...",
+          "type": {
+            "id": 1,
+            "name": "Переводчик"
+          }
+        }
+      ],
+      "new_chapter_date": null
+    }
+  ]
+}

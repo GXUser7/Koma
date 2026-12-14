@@ -1,0 +1,501 @@
+package app.koma.reader.storage
+
+import android.content.Context
+import android.net.Uri
+import androidx.room.Room
+import androidx.room.withTransaction
+import app.koma.reader.core.Chapter
+import app.koma.reader.core.Manga
+import app.koma.reader.core.MangaSource
+import app.koma.reader.core.Page
+import app.koma.reader.ml.BurstPage
+import app.koma.reader.ml.GlossaryTerm
+import app.koma.reader.ml.MangaTranslator
+import app.koma.reader.ml.Stages
+import app.koma.reader.ml.TranslatedPage
+import app.koma.reader.ml.TranslationContext
+import app.koma.reader.ml.normalizeProfile
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import java.io.File
+
+interface StorageHost {
+    val storage: Storage
+}
+
+class Storage(context: Context) {
+    private val app = context.applicationContext
+    private val db = Room.databaseBuilder(app, KomaDatabase::class.java, "koma.db")
+        .addMigrations(KomaDatabase.MIGRATION_1_2)
+        .build()
+    val dao = db.dao()
+    private val books = app.filesDir.resolve("chapters")
+    private val cache = app.cacheDir.resolve("reader")
+    val local = LocalSource(app, dao, books)
+
+    lateinit var source: (String) -> MangaSource
+    lateinit var download: suspend (Page, File) -> Unit
+    lateinit var translator: MangaTranslator
+    var profile: () -> String = { "litert_hymt3" }
+    var charging: () -> Boolean = { false }
+
+    private val jobs = ChapterJobs(app, dao)
+    private val notices = ChapterNotifications(app)
+    private val chapterLocks = Array(32) { Mutex() }
+    private val pageLocks = Array(64) { Mutex() }
+    private fun lock(chapter: Chapter) = chapterLocks[chapter.key.hashCode() and 31]
+    private fun pageDir(chapter: Chapter) = cache.resolve(pathId(chapter.key))
+    private fun File.bytes() = walkTopDown().filter { it.isFile }.sumOf { it.length() }
+
+    suspend fun importLocal(uri: Uri, tree: Boolean = false, language: String = "en"): Manga = withContext(Dispatchers.IO) {
+        val (manga, entry) = local.importBook(uri, tree, language)
+        try {
+            db.withTransaction {
+                dao.putItem(LibraryItem(manga, inLibrary = true, downloaded = 1, initialized = true))
+                dao.putChapter(entry)
+            }
+            manga
+        } catch (error: Throwable) {
+            local.file(entry.chapter)?.delete()
+            local.coverFile(entry.chapter).delete()
+            throw error
+        }
+    }
+
+    suspend fun exportBackup(uri: Uri) = withContext(Dispatchers.IO) {
+        val backup = db.withTransaction {
+            val items = dao.shelf()
+            LibraryBackup(items = items, chapters = items.flatMap { dao.chapterList(it.key) })
+        }
+        requireNotNull(app.contentResolver.openOutputStream(uri, "wt")).use { backup.write(it) }
+    }
+
+    suspend fun importBackup(uri: Uri): Int = withContext(Dispatchers.IO) {
+        val backup = requireNotNull(app.contentResolver.openInputStream(uri)).use { LibraryBackup.read(it) }
+        val chapters = backup.chapters.groupBy { it.mangaKey }
+        db.withTransaction {
+            for (item in backup.items) {
+                val existing = dao.item(item.key)
+                val restored = item.restored(existing)
+                dao.putItem(restored)
+                val saved = dao.chapterList(item.key).associateBy { it.key }
+                val preferLocal = existing != null && existing.lastRead > item.lastRead
+                val entries = chapters[item.key].orEmpty().map { it.restored(saved[it.key], preferLocal) }
+                dao.putChapters(entries)
+                dao.recount(item.key)
+            }
+        }
+        backup.items.size
+    }
+
+    suspend fun clearCache() = withContext(Dispatchers.IO) {
+        cache.walkBottomUp().forEach { file -> if (file.extension != "part") file.delete() }
+        dao.clearFeeds()
+    }
+    suspend fun cacheBytes() = withContext(Dispatchers.IO) { cache.bytes() }
+    suspend fun chapterBytes() = withContext(Dispatchers.IO) { books.bytes() }
+
+    suspend fun merge(manga: Manga, chapters: List<Chapter>) {
+        val changed = db.withTransaction {
+            val current = dao.item(manga.key) ?: LibraryItem(manga)
+            val stored = dao.chapterList(manga.key).associateBy { it.key }
+            val watching = current.follow && current.status != "COMPLETED"
+            val now = System.currentTimeMillis()
+            val releases = ReleaseIndex(stored.values.map { it.chapter })
+            val added = mutableListOf<Chapter>()
+            val entries = chapters.distinctBy { it.key }.mapNotNull { chapter ->
+                require(chapter.sourceId == manga.sourceId && chapter.mangaId == manga.id)
+                val old = stored[chapter.key]
+                when {
+                    old?.chapter == chapter -> null
+                    old != null -> old.copy(chapter = chapter, number = chapter.number)
+                    current.initialized && watching && releases.isNew(chapter) -> {
+                        added.add(chapter)
+                        ChapterItem(chapter, fresh = true, added = now)
+                    }
+                    else -> ChapterItem(chapter)
+                }
+            }
+            dao.putItem(current.copy(manga = manga, initialized = current.initialized || chapters.isNotEmpty(), error = null))
+            dao.putChapters(entries)
+            dao.recount(manga.key)
+            current to added
+        }
+        val (book, added) = changed
+        if (added.isNotEmpty()) {
+            notices.newChapters(manga, added)
+            if (book.autoDownload) added.forEach { enqueue(it, book.autoRu) }
+        }
+    }
+
+    suspend fun progress(chapter: Chapter, page: Int, count: Int) {
+        require(page in 0 until count)
+        db.withTransaction {
+            val entry = dao.chapter(chapter.key) ?: ChapterItem(chapter)
+            val item = dao.item(entry.mangaKey) ?: return@withTransaction
+            dao.putChapter(entry.copy(page = page, count = count, fresh = false,
+                read = entry.read || page == count - 1))
+            dao.putItem(item.copy(chapterKey = chapter.key, page = page, count = count,
+                lastRead = System.currentTimeMillis()))
+            if (entry.fresh) dao.recount(item.key)
+        }
+    }
+
+    suspend fun pages(chapter: Chapter): List<Page> = withContext(Dispatchers.IO) {
+        val stored = local.file(chapter)
+        val list = when {
+            stored != null -> storedPages(stored)
+            chapter.sourceId == local.descriptor.id -> local.getPages(chapter)
+            else -> source(chapter.sourceId).getPages(chapter)
+        }
+        require(list.isNotEmpty()) { "В главе нет страниц" }
+        list
+    }
+
+    suspend fun pageFile(chapter: Chapter, pages: List<Page>, page: Int): File = withContext(Dispatchers.IO) {
+        val descriptor = pages[page]
+        val dir = pageDir(chapter)
+        val target = dir.resolve("$page.img")
+        pageLocks[target.hashCode() and 63].withLock {
+            if (target.length() > 0) return@withLock target
+            dir.mkdirs()
+            val tmp = File.createTempFile("page", ".part", dir)
+            try {
+                val file = local.file(chapter)
+                if (file != null) extractPage(file, pages, page, tmp)
+                else {
+                    require(chapter.sourceId != "local") { "Книга удалена" }
+                    download(descriptor, tmp)
+                }
+                Cbz.imageExtension(tmp)
+                ensureActive()
+                tmp.commitTo(target)
+                target
+            } finally {
+                tmp.delete()
+            }
+        }
+    }
+
+    private suspend fun translationContext(chapter: Chapter, page: Int, language: String): TranslationContext {
+        val mangaKey = "${chapter.sourceId}:${chapter.mangaId}"
+        val manga = dao.item(mangaKey)?.manga
+        val glossary = dao.glossary(mangaKey).map { GlossaryTerm(it.source, it.target, it.note) }
+        val prevLines = if (page > 0) {
+            dao.translation(chapter.key, page - 1)?.data
+                ?.takeIf { it.language == language && it.bubbles.isNotEmpty() }
+                ?.bubbles
+                ?.filter { it.original.isNotBlank() && it.ru.isNotBlank() }
+                ?.takeLast(4)
+                ?.map { it.original to it.ru }
+                .orEmpty()
+        } else emptyList()
+        return TranslationContext(
+            mangaKey = mangaKey,
+            title = manga?.title.orEmpty(),
+            genres = manga?.genres.orEmpty(),
+            glossary = glossary,
+            previousLines = prevLines
+        )
+    }
+
+    suspend fun translate(chapter: Chapter, page: Int, file: File, language: String): TranslatedPage =
+        withContext(Dispatchers.IO) {
+            val lang = language.lowercase().substringBefore('-')
+            val profileId = normalizeProfile(profile())
+            val cached = dao.translation(chapter.key, page)?.data?.takeIf { it.language == lang }
+            if (cached != null && cached.profile == profileId) return@withContext cached
+            val ctx = translationContext(chapter, page, lang)
+            translator.translate(
+                file = file,
+                language = lang,
+                profile = profileId,
+                cached = cached,
+                context = ctx,
+                loadCached = { dao.translation(chapter.key, page)?.data }
+            ) { data ->
+                ensureActive()
+                db.withTransaction {
+                    if (file.isFile) dao.putTranslation(TranslatedPageEntity(chapter.key, page, data))
+                }
+            }
+        }
+
+    /** Clear cached OCR + translation for one page and re-run OCR + translation fresh. */
+    suspend fun retranslatePage(chapter: Chapter, page: Int, file: File, language: String): TranslatedPage =
+        withContext(Dispatchers.IO) {
+            dao.removeTranslation(chapter.key, page)
+            translate(chapter, page, file, language)
+        }
+
+    /**
+     * Reader lookahead Burst-OCR + Warm-LLM pipeline for [centerIndex .. centerIndex + lookahead].
+     * Ensures page [centerIndex] is translated first, then prefetches upcoming pages using the
+     * cached prefix KV state without cold-reloading the model.
+     */
+    suspend fun translateWindow(
+        chapter: Chapter,
+        pages: List<Page>,
+        centerIndex: Int,
+        language: String,
+        lookahead: Int = 2,
+        onPageDone: (suspend (Int, TranslatedPage) -> Unit)? = null
+    ) = withContext(Dispatchers.IO) {
+        val lang = language.lowercase().substringBefore('-')
+        if (lang == "ru" || centerIndex !in pages.indices) return@withContext
+        val profileId = normalizeProfile(profile())
+        val indices = (centerIndex..minOf(centerIndex + lookahead, pages.lastIndex)).toList()
+        val pending = mutableListOf<BurstPage>()
+        for (idx in indices) {
+            ensureActive()
+            val saved = dao.translation(chapter.key, idx)?.data
+            if (saved?.language == lang && saved.profile == profileId) continue
+            val file = try {
+                pageFile(chapter, pages, idx)
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                if (idx == centerIndex) throw e else continue
+            }
+            pending.add(BurstPage(idx, file))
+        }
+        if (pending.isEmpty()) {
+            translator.clearStatus()
+            return@withContext
+        }
+        translator.translateBurst(
+            pages = pending,
+            language = lang,
+            profile = profileId,
+            chapterKey = chapter.key,
+            totalChapterPages = pages.size,
+            autoDownload = false,
+            contextForPage = { idx -> translationContext(chapter, idx, lang) },
+            loadCached = { idx -> dao.translation(chapter.key, idx)?.data },
+            save = { idx, data ->
+                ensureActive()
+                db.withTransaction {
+                    dao.putTranslation(TranslatedPageEntity(chapter.key, idx, data))
+                }
+            },
+            onPageDone = onPageDone
+        )
+    }
+
+    /** Fast Room check whether [page] already has a saved translation (including 0-bubble art pages). */
+    suspend fun isPageTranslated(chapterKey: String, page: Int, language: String, profileId: String): Boolean =
+        withContext(Dispatchers.IO) {
+            val lang = language.lowercase().substringBefore('-')
+            val saved = dao.translation(chapterKey, page)?.data ?: return@withContext false
+            saved.language == lang && saved.profile == normalizeProfile(profileId)
+        }
+
+    /**
+     * Translate ONE page for the Reader priority scheduler:
+     * downloads ONLY [page] (never blocking visible page N behind N+1/N+2 downloads or OCR!),
+     * runs OCR + warm LLM translation, and persists to Room immediately.
+     */
+    suspend fun translateReaderPage(
+        chapter: Chapter,
+        pages: List<Page>,
+        page: Int,
+        language: String,
+        profileId: String,
+        isPrefetchNow: () -> Boolean,
+        onPageDone: (suspend (Int, TranslatedPage) -> Unit)? = null
+    ) = withContext(Dispatchers.IO) {
+        val lang = language.lowercase().substringBefore('-')
+        if (lang == "ru" || page !in pages.indices) return@withContext
+        val resolvedProfile = normalizeProfile(profileId)
+        if (isPageTranslated(chapter.key, page, lang, resolvedProfile)) return@withContext
+        val file = pageFile(chapter, pages, page)
+        val ctx = translationContext(chapter, page, lang)
+        val result = translator.translateForReader(
+            file = file,
+            language = lang,
+            profile = resolvedProfile,
+            context = ctx,
+            pageIndex = page,
+            isPrefetchNow = isPrefetchNow,
+            loadCached = { dao.translation(chapter.key, page)?.data },
+            save = { data ->
+                ensureActive()
+                db.withTransaction {
+                    if (file.isFile) dao.putTranslation(TranslatedPageEntity(chapter.key, page, data))
+                }
+            }
+        )
+        onPageDone?.invoke(page, result)
+    }
+
+    /**
+     * 2-pass chapter pre-translation for DownloadAndTranslateWorker:
+     * - Fails fast if the chosen translator model is not installed yet (never hangs on 3.6 GB download).
+     * - Protects warm LLM from ON_STOP / TRIM_MEMORY_UI_HIDDEN via [MangaTranslator.runAsBackgroundWorker].
+     * - Pass 1: Burst-OCR uncached pages in small chunks of 4, yielding to foreground Reader between chunks.
+     * - Pass 2: Translate every page sequentially in ONE warm LLM session + cached chapter prefix.
+     */
+    internal suspend fun translateChapterStored(
+        chapter: Chapter,
+        pages: List<Page>,
+        onProgress: suspend (Float, String) -> Unit
+    ) = withContext(Dispatchers.IO) {
+        val lang = chapter.language.lowercase().substringBefore('-')
+        val profileId = normalizeProfile(profile())
+        if (lang == "ru" || pages.isEmpty()) {
+            onProgress(1f, "Готово")
+            return@withContext
+        }
+        translator.ensureTranslatorReadyForWorker(profileId)
+        val source = requireNotNull(local.file(chapter)) { "Глава удалена" }
+        val total = pages.size
+        translator.runAsBackgroundWorker {
+            val needsOcr = pages.indices.filter { idx ->
+                dao.translation(chapter.key, idx)?.data?.language != lang
+            }
+            // Pass 1 (0%..40%): Burst-OCR uncached pages in small chunks of 2 temp files (low RAM & Reader contention).
+            if (needsOcr.isNotEmpty()) {
+                val dir = pageDir(chapter).apply { mkdirs() }
+                var ocrDone = 0
+                for (chunk in needsOcr.chunked(2)) {
+                    ensureActive()
+                    Stages.yieldToForegroundIfWaiting()
+                    val extracted = mutableListOf<BurstPage>()
+                    try {
+                        for (idx in chunk) {
+                            ensureActive()
+                            val tmp = File.createTempFile("ocr_${idx}_", ".part", dir)
+                            extractPage(source, pages, idx, tmp)
+                            extracted.add(BurstPage(idx, tmp))
+                        }
+                        translator.ocrBatch(
+                            pages = extracted,
+                            language = lang,
+                            loadCached = { idx -> dao.translation(chapter.key, idx)?.data },
+                            save = { idx, data ->
+                                ensureActive()
+                                db.withTransaction {
+                                    dao.putTranslation(TranslatedPageEntity(chapter.key, idx, data))
+                                }
+                                ocrDone++
+                                onProgress(
+                                    (0.40f * ocrDone / needsOcr.size).coerceIn(0f, 0.40f),
+                                    "Поиск текста · $ocrDone / ${needsOcr.size} стр."
+                                )
+                            }
+                        )
+                    } finally {
+                        extracted.forEach { it.file.delete() }
+                    }
+                }
+            } else {
+                onProgress(0.40f, "Перевод · 0 / $total стр.")
+            }
+            // Pass 2 (40%..100%): Translate all pages in ONE warm LLM session + prefix KV reuse.
+            var translatedCount = 0
+            translator.translateCachedPages(
+                pageIndices = pages.indices.toList(),
+                language = lang,
+                profile = profileId,
+                contextForPage = { idx -> translationContext(chapter, idx, lang) },
+                loadCached = { idx -> dao.translation(chapter.key, idx)?.data },
+                save = { idx, data ->
+                    ensureActive()
+                    db.withTransaction {
+                        dao.putTranslation(TranslatedPageEntity(chapter.key, idx, data))
+                    }
+                },
+                onPageDone = { _, _ ->
+                    translatedCount++
+                    onProgress(
+                        (0.40f + 0.60f * translatedCount / total).coerceIn(0.40f, 1f),
+                        "Перевод · $translatedCount / $total стр."
+                    )
+                }
+            )
+            onProgress(1f, "Готово · $total / $total стр.")
+        }
+    }
+
+    // Legacy single-page entry kept for tests/callers if needed.
+    internal suspend fun translateStored(chapter: Chapter, pages: List<Page>, page: Int) {
+        val cached = dao.translation(chapter.key, page)?.data
+        val profileId = normalizeProfile(profile())
+        if (cached?.profile == profileId && cached.language == chapter.language.lowercase().substringBefore('-')) return
+        val source = requireNotNull(local.file(chapter)) { "Глава удалена" }
+        val dir = pageDir(chapter).apply { mkdirs() }
+        val input = File.createTempFile("ocr", ".part", dir)
+        try {
+            extractPage(source, pages, page, input)
+            translate(chapter, page, input, chapter.language)
+        } finally {
+            input.delete()
+        }
+    }
+
+    suspend fun delete(chapter: Chapter) = withContext(Dispatchers.IO) {
+        dao.task(chapter.key)?.let { cancel(it) }
+        lock(chapter).withLock {
+            val file = local.file(chapter)
+            if (file != null) check(file.delete()) { "Не удалось удалить главу" }
+            pageDir(chapter).walkBottomUp().forEach { it.delete() }
+            val imported = chapter.sourceId == "local"
+            if (imported) local.coverFile(chapter).delete()
+            db.withTransaction {
+                dao.removeTranslations(chapter.key)
+                val old = dao.chapter(chapter.key) ?: return@withTransaction
+                if (imported) {
+                    dao.removeChapter(chapter.key)
+                    dao.removeItem(old.mangaKey)
+                    dao.bindings(old.mangaKey).forEach { dao.unbind(old.mangaKey, it.tracker) }
+                } else {
+                    dao.putChapter(old.copy(downloaded = false))
+                    dao.recount(old.mangaKey)
+                }
+            }
+        }
+    }
+
+    fun schedule(hours: Int, wifiOnly: Boolean) = jobs.schedule(hours, wifiOnly)
+    fun checkNow() = jobs.checkNow()
+    suspend fun chargingChanged() = jobs.chargingChanged(charging())
+    suspend fun enqueue(
+        chapter: Chapter,
+        translate: Boolean = false,
+        now: Boolean = false,
+        languageOverride: String? = null
+    ) = withContext(Dispatchers.IO) {
+        val target = languageOverride?.takeIf { it.isNotBlank() }?.let { chapter.copy(language = it) } ?: chapter
+        val ru = translate && !target.language.equals("ru", true)
+        val stored = local.file(target) != null
+        if (stored && !ru) return@withContext
+        jobs.start(DownloadTask(target, ru, immediate = now), requiresNetwork = !stored, chargingOnly = ru && !now && charging())
+    }
+
+    suspend fun now(task: DownloadTask) = enqueue(task.chapter, task.translate, now = true)
+    suspend fun pause(task: DownloadTask) = jobs.stop(task, pause = true)
+    suspend fun cancel(task: DownloadTask) = jobs.stop(task, pause = false)
+
+    internal suspend fun store(chapter: Chapter, onPage: suspend (Float) -> Unit) = withContext(Dispatchers.IO) {
+        lock(chapter).withLock {
+            if (local.file(chapter) == null) {
+                require(chapter.sourceId != "local") { "Книга удалена" }
+                val pages = pages(chapter)
+                Cbz.write(books.chapterPath(chapter, "cbz"), pages.size) { index, tmp ->
+                    ensureActive()
+                    val cached = pageDir(chapter).resolve("$index.img")
+                    if (cached.isFile) cached.copyTo(tmp, overwrite = true) else download(pages[index], tmp)
+                    ensureActive()
+                    onPage((index + 1f) / pages.size)
+                }
+            }
+            db.withTransaction {
+                val item = dao.chapter(chapter.key) ?: ChapterItem(chapter)
+                dao.putChapter(item.copy(downloaded = true))
+                dao.recount(item.mangaKey)
+            }
+        }
+    }
+}

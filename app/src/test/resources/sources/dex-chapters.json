@@ -1,0 +1,27 @@
+{
+  "result": "ok",
+  "response": "collection",
+  "data": [
+    {
+      "id": "0aaf8b27-0013-4ae0-8935-91a089466874",
+      "type": "chapter",
+      "attributes": {
+        "volume": "1",
+        "chapter": "1",
+        "title": "",
+        "translatedLanguage": "en",
+        "externalUrl": null,
+        "isUnavailable": false,
+        "publishAt": "2018-01-15T16:38:24+00:00",
+        "readableAt": "2018-01-15T16:38:24+00:00",
+        "createdAt": "2018-01-15T16:38:24+00:00",
+        "updatedAt": "2024-12-30T13:12:39+00:00",
+        "pages": 15,
+        "version": 3
+      }
+    }
+  ],
+  "limit": 100,
+  "offset": 0,
+  "total": 1761768
+}

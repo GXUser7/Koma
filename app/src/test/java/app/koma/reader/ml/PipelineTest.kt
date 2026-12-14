@@ -1,0 +1,933 @@
+package app.koma.reader.ml
+
+import java.io.File
+import java.nio.file.Files
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
+import org.junit.Assert.*
+import org.junit.Test
+
+class PipelineTest {
+    private val lines = listOf(
+        SpeechBubble(7, 0.6f, 0.1f, 0.8f, 0.3f, -1, "Hello"),
+        SpeechBubble(19, 0.2f, 0.1f, 0.4f, 0.3f, -1, "Hi")
+    )
+    private val page = TranslatedPage(640, 900, "en", lines)
+
+    @Test fun grammarAndJsonKeepOriginalIdsAndBounds() {
+        val grammar = Batch.grammar(lines)
+        assertTrue(grammar.contains("""ws ::= [ \t\n]{0,4}"""))
+        assertTrue(grammar.contains(""" "\"id\"" ws ":" ws "7" """))
+        assertTrue(grammar.contains(""" "\"id\"" ws ":" ws "19" """))
+        assertTrue(grammar.contains("char{1,240}"))
+        val reply = """[{"id":19,"ru":"Здравствуй!"},{"id":7,"ru":"Привет!"}]"""
+        val result = Batch.parse(reply, lines)
+        assertEquals(listOf(7, 19), result.map { it.id })
+        assertEquals(listOf("Привет!", "Здравствуй!"), result.map { it.ru })
+        assertEquals(lines.map { it.original }, result.map { it.original })
+    }
+
+    @Test fun parseStripsReasoningAndMarkdownFences() {
+        val noisy = "<think>\nreasoning\n</think>\n```json\n[{\"id\":7,\"ru\":\"Привет!\"},{\"id\":19,\"ru\":\"Хай!\"}]\n```"
+        val result = Batch.parse(noisy, lines)
+        assertEquals(listOf("Привет!", "Хай!"), result.map { it.ru })
+    }
+
+    @Test fun promptFormattingGemma4HyMt3AndPlamo3AndLiteRt() {
+        val jaLines = listOf(
+            SpeechBubble(0, 0.8f, 0.1f, 0.9f, 0.3f, -1, "その時間"),
+            SpeechBubble(1, 0.1f, 0.1f, 0.2f, 0.3f, -1, "わずか1分!!<script>")
+        )
+        val ctx = TranslationContext(
+            mangaKey = "rawkuma:1",
+            title = "Test Manga",
+            genres = listOf("Action", "Drama"),
+            glossary = listOf(GlossaryTerm("シェリダン", "Шеридан", "муж.")),
+            previousLines = listOf("前のセリフ" to "Предыдущая реплика")
+        )
+
+        val gemma4Plan = Batch.plan(ModelFamily.GEMMA4, "ja", jaLines, ctx, isLiteRt = false)
+        assertTrue(gemma4Plan.prefix.startsWith("<|turn>system\n"))
+        assertTrue(gemma4Plan.prefix.endsWith("<turn|>\n"))
+        assertTrue(gemma4Plan.prefix.contains("シェリダン => Шеридан (муж.)"))
+        assertTrue(gemma4Plan.prefix.contains("Test Manga"))
+        assertTrue(gemma4Plan.prefix.contains("""{"id":0,"ru":"""))
+        assertTrue(gemma4Plan.prefix.contains("Preserve exact numbers, time units, negations"))
+        assertTrue(gemma4Plan.prefix.contains("never add profanity that is not in the source"))
+        assertFalse(gemma4Plan.prefix.contains("たった30秒"))
+        assertFalse(gemma4Plan.prefix.contains("マジでやべぇな"))
+        assertTrue(gemma4Plan.prefix.contains("勝手に行くなよ"))
+        assertEquals(0.38f, gemma4Plan.sampling.temp, 1e-4f)
+        assertEquals(0.85f, gemma4Plan.sampling.topP, 1e-4f)
+        assertEquals(1.03f, gemma4Plan.sampling.repeatPenalty, 1e-4f)
+        assertEquals(0.05f, gemma4Plan.sampling.minP, 1e-4f)
+        assertEquals(20, gemma4Plan.sampling.topK)
+        assertTrue(gemma4Plan.dynamic.startsWith("<|turn>user\n"))
+        assertTrue(gemma4Plan.dynamic.endsWith("<|turn>model\n<|channel>thought\n<channel|>"))
+        assertTrue(gemma4Plan.dynamic.contains("前のセリフ -> Предыдущая реплика"))
+        assertFalse(gemma4Plan.dynamic.contains("<script>"))
+        assertTrue(gemma4Plan.dynamic.contains("\\u003cscript>"))
+
+        val hymtPlan = Batch.plan(ModelFamily.HYMT, "ja", jaLines, ctx, isLiteRt = false)
+        assertTrue(hymtPlan.prefix.startsWith(Batch.HY_BOS))
+        assertTrue(hymtPlan.prefix.endsWith(Batch.HY_SYS_END))
+        assertFalse(hymtPlan.prefix.contains("You are a skilled Russian manga localization translator"))
+        assertTrue(hymtPlan.prefix.contains("Translate manga speech bubbles from Japanese"))
+        assertTrue(hymtPlan.prefix.length < gemma4Plan.prefix.length)
+        assertEquals(0.35f, hymtPlan.sampling.temp, 1e-4f)
+        assertEquals(0.60f, hymtPlan.sampling.topP, 1e-4f)
+        assertEquals(1.03f, hymtPlan.sampling.repeatPenalty, 1e-4f)
+        assertTrue(hymtPlan.dynamic.startsWith(Batch.HY_USER))
+        assertTrue(hymtPlan.dynamic.endsWith(Batch.HY_ASSISTANT))
+        assertTrue(hymtPlan.prefix.contains('\uFF5C'))
+        assertTrue(hymtPlan.prefix.contains('\u2581'))
+
+        val hymt7bPlan = Batch.plan(ModelFamily.HYMT_7B, "ja", jaLines, ctx, isLiteRt = false)
+        assertTrue(hymt7bPlan.prefix.startsWith("<|startoftext|>"))
+        assertTrue(hymt7bPlan.prefix.endsWith("<|extra_4|>"))
+        assertFalse(hymt7bPlan.prefix.contains("You are a skilled Russian manga localization translator"))
+        assertTrue(hymt7bPlan.dynamic.endsWith("<|extra_0|>"))
+        assertFalse(hymt7bPlan.dynamic.startsWith(Batch.HY_USER))
+        assertEquals(0.35f, hymt7bPlan.sampling.temp, 1e-4f)
+        assertEquals(0.60f, hymt7bPlan.sampling.topP, 1e-4f)
+        assertEquals(1.03f, hymt7bPlan.sampling.repeatPenalty, 1e-4f)
+
+        val litePlan = Batch.plan(ModelFamily.HYMT, "ja", jaLines, ctx, isLiteRt = true)
+        assertFalse(litePlan.prefix.contains("<|im_start|>"))
+        assertFalse(litePlan.prefix.contains(Batch.HY_BOS))
+        assertFalse(litePlan.dynamic.contains(Batch.HY_USER))
+        assertEquals(0.35f, litePlan.sampling.temp, 1e-4f)
+        assertEquals(0.60f, litePlan.sampling.topP, 1e-4f)
+        assertTrue(litePlan.jsonSchema.contains("\"minItems\":2"))
+        assertTrue(litePlan.jsonSchema.contains("\"maxItems\":2"))
+
+        val gemmaRetryPlan = Batch.plan(
+            ModelFamily.GEMMA4, "ja", jaLines, ctx, isLiteRt = true,
+            repeatPenaltyBoost = 0.12f, tempBoost = 0.10f,
+            presencePenaltyBoost = 0.25f, frequencyPenaltyBoost = 0.15f, seed = 1337
+        )
+        assertFalse(gemmaRetryPlan.prefix.contains("<|turn>"))
+        assertFalse(gemmaRetryPlan.dynamic.contains("<|channel>"))
+        assertEquals(0.48f, gemmaRetryPlan.sampling.temp, 1e-4f)
+        assertEquals(1.15f, gemmaRetryPlan.sampling.repeatPenalty, 1e-4f)
+        assertEquals(0.25f, gemmaRetryPlan.sampling.presencePenalty, 1e-4f)
+        assertEquals(0.15f, gemmaRetryPlan.sampling.frequencyPenalty, 1e-4f)
+        assertEquals(1337, gemmaRetryPlan.sampling.seed)
+
+        val plamoPlan = Batch.plan(ModelFamily.PLAMO3, "ja", jaLines, ctx, isLiteRt = false)
+        assertEquals(Batch.PLAMO3_PREFIX, plamoPlan.prefix)
+        assertEquals("", plamoPlan.grammar)
+        assertEquals(0.0f, plamoPlan.sampling.temp, 1e-4f)
+        assertEquals(1, plamoPlan.sampling.topK)
+    }
+
+    @Test fun legacyProfileMigrationIsSafe() {
+        assertEquals("plamo3_2b", normalizeProfile("qwen"))
+        assertEquals("plamo3_2b", normalizeProfile("qwen35_2b"))
+        assertEquals("plamo3_2b", normalizeProfile("qwen35_4b"))
+        assertEquals("plamo3_2b", normalizeProfile("qwen35_abliterated"))
+        assertEquals("litert_gemma4_e2b", normalizeProfile("litert_qwen35_4b"))
+        assertEquals("litert_gemma4_e2b", normalizeProfile("gemma"))
+        assertEquals("hymt3", normalizeProfile("hymt2"))
+        assertEquals("hymt3", normalizeProfile("nllb"))
+        assertEquals("litert_hymt3", normalizeProfile("litert_hymt2"))
+        assertEquals("litert_hymt3", normalizeProfile("litert_qwen35_2b"))
+        assertEquals("fast", normalizeProfile("fast"))
+        assertEquals("litert_gemma4_e4b", normalizeProfile("litert_gemma4_e4b"))
+        assertEquals("litert_gemma4_e2b", normalizeProfile("litert_gemma4_e2b"))
+        assertEquals("plamo3_2b", normalizeProfile("plamo3_2b"))
+        assertEquals("hymt3_7b", normalizeProfile("hymt3_7b"))
+        assertEquals("litert_hymt3", normalizeProfile("litert_hymt3"))
+        assertEquals("hymt3", normalizeProfile("hymt3"))
+        assertEquals("litert_hymt3", normalizeProfile("unknown_legacy"))
+    }
+
+    @Test fun malformedOrIncompleteBatchRetriesEachLine() {
+        for (bad in listOf(
+            "обрезано", """[{"id":7,"ru":"А"}]""",
+            """[{"id":7,"ru":"А"},{"id":7,"ru":"Б"}]""",
+            """[{"id":19,"ru":" "},{"id":7,"ru":"Б"}]"""
+        )) {
+            val calls = mutableListOf<List<Int>>()
+            val result = Batch.translate(lines) { request ->
+                calls.add(request.map { it.id })
+                if (request.size == 2) bad else """[{"id":${request.single().id},"ru":"Привет!"}]"""
+            }
+            assertEquals(listOf(listOf(7, 19), listOf(7), listOf(19)), calls)
+            assertEquals(listOf("Привет!", "Привет!"), result.map { it.ru })
+        }
+    }
+
+    @Test fun badSingleResponseIsNotSavedAsTranslation() {
+        assertThrows(IllegalArgumentException::class.java) {
+            Batch.translate(lines.take(1)) { "[]" }
+        }
+    }
+
+    @Test fun persistsOriginalThenClosesSessionsBeforeTranslation() = runBlocking {
+        val events = mutableListOf<String>()
+        val done = Stages.process(
+            null, "en", "hymt2",
+            beforeOcr = { events.add("unload-llm") },
+            open = { events.add("load"); AutoCloseable { events.add("close") } },
+            recognize = { events.add("ocr"); page },
+            translate = {
+                check(events.last() == "close")
+                events.add("llm")
+                it.bubbles.map { line -> line.copy(ru = "Привет!") }
+            },
+            save = { events.add("save ${it.profile}") }
+        )
+        assertEquals(listOf("unload-llm", "load", "ocr", "save ", "close", "llm", "save hymt2"), events)
+        val again = Stages.process<AutoCloseable>(
+            done, "en", "hymt2",
+            open = { error("cached") }, recognize = { error("cached") },
+            translate = { error("cached") }, save = { error("cached") }
+        )
+        assertEquals(done, again)
+    }
+
+    @Test fun cacheCheckInsideGateAvoidsDuplicateWork() = runBlocking {
+        var ocrRuns = 0
+        var saved: TranslatedPage? = null
+        val first = Stages.process(
+            cached = null, language = "en", profile = "hymt2",
+            loadCached = { saved },
+            open = { AutoCloseable {} },
+            recognize = { ocrRuns++; page },
+            translate = { it.bubbles.map { b -> b.copy(ru = "Ок") } },
+            save = { saved = it }
+        )
+        // Second caller arrives with stale cached=null, but loadCached inside gate sees saved page.
+        val second = Stages.process<AutoCloseable>(
+            cached = null, language = "en", profile = "hymt2",
+            loadCached = { saved },
+            open = { error("must not reopen OCR") },
+            recognize = { error("must not re-OCR") },
+            translate = { error("must not re-translate") },
+            save = { error("must not re-save") }
+        )
+        assertEquals(1, ocrRuns)
+        assertEquals(first, second)
+    }
+
+    @Test fun burstOcrRunsOneSessionForUncachedPagesOnly() = runBlocking {
+        val events = mutableListOf<String>()
+        val store = mutableMapOf<Int, TranslatedPage>(
+            0 to page.copy(profile = "hymt2")
+        )
+        val result = Stages.burstOcr(
+            items = listOf(0, 1, 2),
+            language = "en",
+            loadCached = { store[it] },
+            beforeOcr = { events.add("unload") },
+            open = { events.add("open"); AutoCloseable { events.add("close") } },
+            recognizeAll = { _, missing, onReady ->
+                events.add("scan:$missing")
+                for (m in missing) onReady(m, page)
+            },
+            save = { idx, p -> store[idx] = p; events.add("save:$idx") }
+        )
+        assertEquals(listOf("unload", "open", "scan:[1, 2]", "save:1", "save:2", "close"), events)
+        assertEquals(setOf(0, 1, 2), result.keys)
+    }
+
+    @Test fun failedPersistenceStillUnloadsAndUnlocks() = runBlocking {
+        var closed = false
+        val failure = runCatching {
+            Stages.process(null, "en", "fast",
+                open = { AutoCloseable { closed = true } }, recognize = { page },
+                translate = { error("must not start") }, save = { throw IllegalStateException("disk full") }
+            )
+        }
+        assertEquals("disk full", failure.exceptionOrNull()?.message)
+        assertTrue(closed)
+        val result = Stages.process<AutoCloseable>(
+            page, "en", "fast", open = { error("cached") }, recognize = { error("cached") },
+            translate = { emptyList() }, save = {}
+        )
+        assertEquals("fast", result.profile)
+    }
+
+    @Test fun workersAndReaderCannotOverlap() = runBlocking {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var otherStarted = false
+        val reader = async {
+            Stages.process<AutoCloseable>(
+                page, "en", "hymt2", open = { error("cached") }, recognize = { error("cached") },
+                translate = { entered.complete(Unit); release.await(); emptyList() }, save = {}
+            )
+        }
+        entered.await()
+        val worker = async {
+            Stages.process(
+                null, "en", "fast", open = { otherStarted = true; AutoCloseable {} },
+                recognize = { page }, translate = { emptyList() }, save = {}
+            )
+        }
+        yield()
+        assertFalse(otherStarted)
+        release.complete(Unit)
+        reader.await()
+        worker.await()
+        assertTrue(otherStarted)
+    }
+
+    @Test fun tallImageCoveredAndOverlappingBlocksMergedInJapaneseOrder() {
+        val all = tiles(720, 19_000)
+        assertEquals(0, all.first().y0)
+        assertEquals(19_000, all.last().y1)
+        assertTrue(all.zipWithNext().all { (a, b) -> a.y1 > b.y0 && a.y0 < b.y0 })
+        val right = Box(220, 50, 350, 280, 0.98f)
+        val left = Box(10, 28, 95, 135, 0.7f)
+        val lower = Box(20, 300, 115, 420, 0.85f)
+        val boxes = listOf(right.copy(y0 = 60, score = 0.5f), lower, left, right)
+        assertEquals(listOf(right, left, lower), readingOrder(boxes, true))
+        assertEquals(listOf(left, right, lower), readingOrder(boxes, false))
+    }
+
+    @Test fun nmsPreservesFullBubbleOverHigherScoreInnerSubBox() {
+        val innerLine = Box(110, 100, 150, 260, 0.95f) // 1 column inside a 3-column bubble
+        val fullBubble = Box(80, 90, 240, 270, 0.82f)  // full bubble enclosing innerLine
+        val kept = nmsBoxes(listOf(innerLine, fullBubble))
+        assertEquals(listOf(fullBubble), kept)
+    }
+
+    @Test fun nmsDoesNotSwallowTwoDisjointBubblesWithLowerScoreMegaBox() {
+        val leftBubble = Box(140, 771, 216, 992, 0.86f)
+        val rightBubble = Box(289, 772, 405, 989, 0.81f)
+        val megaBox = Box(130, 765, 416, 998, 0.55f)
+        val kept = nmsBoxes(listOf(leftBubble, rightBubble, megaBox))
+        assertEquals(listOf(leftBubble, rightBubble), kept)
+    }
+
+    @Test fun splitDoubleLobeSeparatesSnowmanBubbleWithoutSplittingNormalMultiColumnBubble() {
+        val side = 256
+        val seg = FloatArray(side * side)
+        val luma = FloatArray(side * side) { 0.98f }
+        fun fillSeg(x0: Int, y0: Int, x1: Int, y1: Int) {
+            for (y in y0 until y1) for (x in x0 until x1) seg[y * side + x] = 0.9f
+        }
+        fun fillDark(x0: Int, y0: Int, x1: Int, y1: Int) {
+            for (y in y0 until y1) for (x in x0 until x1) luma[y * side + x] = 0.05f
+        }
+
+        // 1. Snowman double-lobe bubble (like Yani Neko): left-upper 3 cols + black waist wall + right-lower 2 cols.
+        fillSeg(20, 20, 32, 130)
+        fillSeg(40, 20, 52, 100)
+        fillSeg(60, 22, 72, 100)
+        fillDark(84, 15, 88, 120) // vertical pinch outline wall in the waist
+        fillSeg(96, 105, 108, 175)
+        fillSeg(116, 105, 128, 195)
+        val mergedSnowman = Box(12, 12, 138, 205, 0.96f)
+        val split = splitDoubleLobe(
+            mergedSnowman, side,
+            segMask = { x, y -> seg[y * side + x] },
+            luma = { x, y -> luma[y * side + x] }
+        )
+        assertEquals(2, split.size)
+        assertTrue("Left lobe must stay left of waist: ${split[0]}", split[0].x1 <= 86 && split[0].y0 <= 24)
+        assertTrue("Right lobe must stay right of waist: ${split[1]}", split[1].x0 >= 82 && split[1].y0 >= 95)
+
+        // 2. Normal 3-column single Japanese bubble (top-aligned, white interior, short final line) must NOT split.
+        seg.fill(0f)
+        luma.fill(0.98f)
+        fillSeg(20, 20, 32, 85)   // shorter leftmost last line, still top-aligned
+        fillSeg(40, 20, 52, 145)
+        fillSeg(60, 20, 72, 145)
+        val normalBubble = Box(12, 12, 82, 155, 0.95f)
+        val intact = splitDoubleLobe(
+            normalBubble, side,
+            segMask = { x, y -> seg[y * side + x] },
+            luma = { x, y -> luma[y * side + x] }
+        )
+        assertEquals(listOf(normalBubble), intact)
+    }
+
+    @Test fun readingOrderRespectsTwoColumnMangaPanels() {
+        val rightTop = Box(600, 50, 740, 180, 0.9f)
+        val rightBot = Box(600, 220, 740, 360, 0.9f)
+        val leftTall = Box(100, 70, 240, 350, 0.9f)
+        assertEquals(listOf(rightTop, rightBot, leftTall), readingOrder(listOf(leftTall, rightBot, rightTop), rtl = true))
+        assertEquals(listOf(leftTall, rightTop, rightBot), readingOrder(listOf(leftTall, rightBot, rightTop), rtl = false))
+    }
+
+    @Test fun cleanOcrTextNormalizesAllCapsAndHyphens() {
+        assertEquals("What the hell?! I'm OK, it's on TV!", cleanOcrText("WHAT THE HELL?!\nI'M OK, IT'S ON TV!", "en"))
+        assertEquals("This is a problem!", cleanOcrText("THIS IS A PRO-\nBLEM!", "en"))
+        assertEquals("", cleanOcrText(".", "ja"))
+        assertEquals("?!", cleanOcrText("?!", "ja"))
+        assertEquals("その時間", cleanOcrText("その\n時間", "ja"))
+    }
+
+    @Test fun manifestUrlsAndHashesAreWellFormed() {
+        val hex40 = Regex("[0-9a-f]{40}")
+        val hex64 = Regex("[0-9a-f]{64}")
+        for ((id, bundle) in manifest) {
+            assertEquals(id, bundle.spec.id)
+            assertEquals(bundle.files.sumOf { it.bytes }, bundle.spec.bytes)
+            for (file in bundle.files) {
+                val url = bundle.url(file)
+                val rev = url.substringAfter("/resolve/").substringBefore('/')
+                assertTrue("Invalid commit SHA for $id: $rev", hex40.matches(rev))
+                assertTrue("Invalid SHA-256 for $id/${file.name}", hex64.matches(file.sha256))
+                assertTrue("Invalid byte size for $id/${file.name}", file.bytes > 0L)
+            }
+        }
+    }
+
+    @Test fun translationStatusStatesAndGemma4Routing() {
+        val missing = TranslationStatus.ModelMissing("litert_gemma4_e2b", "Gemma 4 · E2B (LiteRT)", 2_588_147_712L, 0)
+        val partial = TranslationStatus.ModelIncomplete("litert_gemma4_e2b", "Gemma 4 · E2B (LiteRT)", 67, 1_749_721_175L, 2_588_147_712L, 0)
+        val downloading = TranslationStatus.DownloadingModel("litert_gemma4_e2b", "Gemma 4 · E2B (LiteRT)", 67, 1_749_721_175L, 2_588_147_712L, 0)
+        val translating = TranslationStatus.Translating("Gemma 4 · E2B (LiteRT)", "GPU", 4, 24, 0, "Перевожу")
+        assertEquals(67, partial.percent)
+        assertEquals(67, downloading.percent)
+        assertEquals(24, translating.generatedTokens)
+        assertEquals("litert_gemma4_e2b", missing.profileId)
+
+        val gemmaSpec = modelSpecOrNull("litert_gemma4_e2b")
+        assertNotNull(gemmaSpec)
+        assertEquals(ModelFamily.GEMMA4, gemmaSpec!!.family)
+        assertTrue(gemmaSpec.isLiteRt)
+        assertTrue(gemmaSpec.isTranslator)
+
+        // LiteRT Gemma 4 receives plain-text prompt (no raw <|turn> tokens) + strict JSON Schema,
+        // and Batch.parse strips any leaked Gemma 4 <|channel>thought...<channel|> block cleanly.
+        val gemmaLitePlan = Batch.plan(ModelFamily.GEMMA4, "ja", lines, isLiteRt = true)
+        assertFalse(gemmaLitePlan.prefix.contains("<|turn>"))
+        assertFalse(gemmaLitePlan.dynamic.contains("<|channel>"))
+        assertEquals(0.38f, gemmaLitePlan.sampling.temp, 1e-4f)
+        assertEquals(1.03f, gemmaLitePlan.sampling.repeatPenalty, 1e-4f)
+        val leakedGemmaReply = "<|channel>thought\nplanning...\n<channel|>[{\"id\":7,\"ru\":\"Привет!\"},{\"id\":19,\"ru\":\"Хай!\"}]"
+        assertEquals(listOf("Привет!", "Хай!"), Batch.parse(leakedGemmaReply, lines).map { it.ru })
+
+        // Proven GPU + CPU winners sit in exact catalog order; all removed Qwen3.5 / Hy-MT2 entries are gone.
+        assertEquals(
+            listOf(
+                "litert_gemma4_e4b",
+                "litert_gemma4_e2b",
+                "plamo3_2b",
+                "hymt3_7b",
+                "litert_hymt3",
+                "hymt3",
+                "fast"
+            ),
+            translatorProfiles
+        )
+        assertNull(manifest["litert_qwen35_4b"])
+        assertNull(manifest["qwen35_4b"])
+        assertNull(manifest["qwen35_2b"])
+        assertNull(manifest["litert_qwen35_2b"])
+        assertNull(manifest["qwen35_abliterated"])
+        assertNull(manifest["hymt2"])
+        assertNull(manifest["litert_hymt2"])
+        val plamoBundle = requireNotNull(manifest["plamo3_2b"])
+        assertEquals(ModelFamily.PLAMO3, plamoBundle.spec.family)
+        assertFalse(plamoBundle.spec.isLiteRt)
+        assertTrue(plamoBundle.spec.isTranslator)
+        assertEquals(1_807_203_040L, plamoBundle.spec.bytes)
+        assertEquals(6.0, plamoBundle.spec.minRamGb, 1e-6)
+        assertEquals(2.2, plamoBundle.spec.estRamGb, 1e-6)
+        assertEquals(
+            "1ffd9073afcc70e35ccc942428aa2b73d7aa2b9ea779bf504b775369e0276c13",
+            plamoBundle.files.single().sha256
+        )
+        assertEquals(ModelFamily.HYMT_7B, modelSpecOrNull("hymt3_7b")?.family)
+        assertTrue(modelSpecOrNull("litert_gemma4_e4b")?.isLiteRt == true)
+        assertTrue(modelSpecOrNull("litert_gemma4_e2b")?.isLiteRt == true)
+    }
+
+    @Test fun lifecycleGuardProtectsActiveWorkerFromBackgroundUnloadUntilExit() {
+        var unloads = 0
+        val guard = LifecycleUnloadGuard { unloads++ }
+
+        // No worker active -> ON_STOP / UI_HIDDEN immediately reclaims RAM.
+        assertTrue(guard.onAppBackground(urgent = false))
+        assertEquals(1, unloads)
+
+        // App returns to foreground, background chapter worker starts.
+        guard.onAppForeground()
+        guard.enterWorker()
+        assertTrue(guard.hasActiveWorker)
+
+        // User locks screen / switches apps while worker is active -> MUST NOT unload!
+        assertFalse(guard.onAppBackground(urgent = false))
+        assertEquals(1, unloads)
+
+        // Worker finishes while app is still in background -> MUST unload immediately!
+        assertTrue(guard.exitWorker())
+        assertFalse(guard.hasActiveWorker)
+        assertEquals(2, unloads)
+
+        // Worker finishes after returning to foreground -> MUST NOT unload warm model.
+        guard.onAppForeground()
+        guard.enterWorker()
+        assertFalse(guard.exitWorker())
+        assertEquals(2, unloads)
+
+        // Urgent memory pressure (onLowMemory / TRIM_MEMORY_RUNNING_CRITICAL / MODERATE+) unloads even with active worker.
+        guard.enterWorker()
+        assertTrue(guard.onAppBackground(urgent = true))
+        assertEquals(3, unloads)
+        // Exiting while still in background cleans up safely (idempotent unload).
+        assertTrue(guard.exitWorker())
+        assertEquals(4, unloads)
+    }
+
+    @Test fun readerPrefetchProcessesVisiblePageFirstAndPromotesOnSwipe() = runBlocking {
+        val ready = mutableSetOf<Int>()
+        val order = mutableListOf<Int>()
+        var page1Started = CompletableDeferred<Unit>()
+        var releasePage1 = CompletableDeferred<Unit>()
+        var promotedFlag: Boolean? = null
+        var aborts = 0
+        val allDone = CompletableDeferred<Unit>()
+
+        val core = ReaderPrefetchCore(
+            scope = this,
+            isReady = { _, p, _, _ -> p in ready },
+            processPage = { _, p, _, _, isPrefetchNow ->
+                order.add(p)
+                if (p == 1) {
+                    assertTrue("Page 1 must start as prefetch while user is on page 0", isPrefetchNow())
+                    page1Started.complete(Unit)
+                    releasePage1.await()
+                    promotedFlag = isPrefetchNow()
+                }
+                ready.add(p)
+                if (ready.containsAll(listOf(0, 1, 2, 3))) allDone.complete(Unit)
+            },
+            onAbortCurrent = { aborts++ }
+        )
+
+        // User opens page 0 -> page 0 MUST finish BEFORE page 1 starts!
+        core.request(ReaderPrefetchCore.Demand("ch1", totalPages = 6, visiblePage = 0, language = "ja", profile = "litert_hymt3"))
+        page1Started.await()
+        assertEquals(listOf(0, 1), order)
+        assertTrue("Visible page 0 must be ready before lookahead page 1 runs", 0 in ready)
+
+        // User swipes to page 1 WHILE page 1 is actively prefetching -> MUST promote in-place, ZERO aborts!
+        core.request(ReaderPrefetchCore.Demand("ch1", totalPages = 6, visiblePage = 1, language = "ja", profile = "litert_hymt3"))
+        assertEquals(0, aborts)
+        releasePage1.complete(Unit)
+        allDone.await()
+        assertEquals(false, promotedFlag)
+        assertEquals(listOf(0, 1, 2, 3), order)
+        core.stop()
+    }
+
+    @Test fun zeroBubblePureArtPageCachedAndSkippedOnSubsequentPass() = runBlocking {
+        val artPage = TranslatedPage(1127, 1600, "ja", emptyList())
+        var ocrCalls = 0
+        var llmCalls = 0
+        var saved: TranslatedPage? = null
+
+        val first = Stages.process(
+            cached = null, language = "ja", profile = "litert_hymt3",
+            loadCached = { saved },
+            open = { AutoCloseable {} },
+            recognize = { ocrCalls++; artPage },
+            translate = { llmCalls++; error("must not call LLM for 0-bubble page") },
+            save = { saved = it }
+        )
+        assertEquals("litert_hymt3", first.profile)
+        assertTrue(first.bubbles.isEmpty())
+        assertEquals(1, ocrCalls)
+        assertEquals(0, llmCalls)
+
+        // Re-running on the same pure-art page must hit cache and skip both OCR and LLM.
+        val second = Stages.process<AutoCloseable>(
+            cached = null, language = "ja", profile = "litert_hymt3",
+            loadCached = { saved },
+            open = { error("must not re-OCR 0-bubble art page") },
+            recognize = { error("must not re-OCR 0-bubble art page") },
+            translate = { error("must not call LLM") },
+            save = { error("must not re-save") }
+        )
+        assertEquals(first, second)
+    }
+
+    @Test fun repetitionLoopDetectorCatchesLoopsWithoutFalsePositives() {
+        // Real Qwen3.5-4B GPU loops caught on Yani Neko p.6 + stutter loops:
+        assertTrue(Batch.hasRepetitionLoop("Кхм-кхм, кхм-кхм, кхм-кхм, кхм-кхм!..."))
+        assertTrue(Batch.hasRepetitionLoop("Раз в полгода, почти раз в полгода"))
+        assertTrue(Batch.hasRepetitionLoop("Раз в полгода, почти раз в полгода, почти раз в полгода!"))
+        assertTrue(Batch.hasRepetitionLoop("Да-да-да-да-да-да-да!"))
+        assertTrue(Batch.hasRepetitionLoop("Не-й-й-й-й-й-й"))
+
+        // Normal expressive manga lines MUST NOT false-positive:
+        assertFalse(Batch.hasRepetitionLoop("Всего 1 минуту!!"))
+        assertFalse(Batch.hasRepetitionLoop("Ха-ха!"))
+        assertFalse(Batch.hasRepetitionLoop("Ха-ха-ха!"))
+        assertFalse(Batch.hasRepetitionLoop("Эй, эй!"))
+        assertFalse(Batch.hasRepetitionLoop("Стой, стой!"))
+        assertFalse(Batch.hasRepetitionLoop("А-а-а-а!"))
+        assertFalse(Batch.hasRepetitionLoop("Нет, нет, я не об этом!"))
+        assertFalse(Batch.hasRepetitionLoop("Куда он делся, мяу~!"))
+    }
+
+    @Test fun batchTranslateRetriesOnlyLoopedBubblesOnce() {
+        val retriedIds = mutableListOf<List<Int>>()
+        val result = Batch.translate(
+            bubbles = lines,
+            retryGenerate = { bad ->
+                retriedIds.add(bad.map { it.id })
+                """[{"id":${bad.single().id},"ru":"Мой сфинктер на пределе!"}]"""
+            },
+            generate = {
+                """[{"id":7,"ru":"Куда он делся?!"},{"id":19,"ru":"Кхм-кхм, кхм-кхм, кхм-кхм, кхм-кхм!..."}]"""
+            }
+        )
+        assertEquals(listOf(listOf(19)), retriedIds)
+        assertEquals(listOf("Куда он делся?!", "Мой сфинктер на пределе!"), result.map { it.ru })
+    }
+
+    @Test fun lifecycleGuardShouldUnloadNowPreventsStaleBackgroundBounceUnload() {
+        var unloads = 0
+        val guard = LifecycleUnloadGuard { unloads++ }
+        assertTrue(guard.onAppBackground(urgent = false))
+        assertTrue(guard.shouldUnloadNow())
+
+        // User bounces back to foreground before queued Stages.exclusive unload acquires lock -> MUST NOT unload!
+        guard.onAppForeground()
+        assertFalse(guard.shouldUnloadNow())
+
+        // Worker starts while app goes back to background -> MUST NOT unload!
+        guard.enterWorker()
+        assertFalse(guard.onAppBackground(urgent = false))
+        assertFalse(guard.shouldUnloadNow())
+        assertTrue(guard.exitWorker())
+        assertTrue(guard.shouldUnloadNow())
+    }
+
+    @Test fun prefetchHonestPromotionForegroundDemandAndFailureRecovery() = runBlocking {
+        val ready = mutableSetOf(0)
+        val promotedPages = mutableListOf<Int>()
+        val foregroundHistory = mutableListOf<Boolean>()
+        val reportedPrefetchPages = mutableListOf<Int?>()
+        val page1Running = CompletableDeferred<Unit>()
+        val releasePage1 = CompletableDeferred<Unit>()
+        val page2Done = CompletableDeferred<Unit>()
+        val page1RetriedAfterSwipe = CompletableDeferred<Unit>()
+        var failNextPage1 = false
+        var page1Calls = 0
+
+        val core = ReaderPrefetchCore(
+            scope = this,
+            isReady = { _, p, _, _ -> p in ready },
+            processPage = { _, p, _, _, isPrefetchNow ->
+                if (p == 1) {
+                    page1Calls++
+                    if (failNextPage1) {
+                        failNextPage1 = false
+                        return@ReaderPrefetchCore // Simulate transient prefetch failure without saving to ready!
+                    }
+                    if (page1Calls == 1) {
+                        page1Running.complete(Unit)
+                        releasePage1.await()
+                        assertFalse("Promoted page 1 must flip isPrefetchNow to false without restart", isPrefetchNow())
+                        ready.add(1)
+                    } else {
+                        ready.add(1)
+                        page1RetriedAfterSwipe.complete(Unit)
+                    }
+                } else {
+                    ready.add(p)
+                    if (p == 2) page2Done.complete(Unit)
+                }
+            },
+            onState = { _, _, _, prefetching -> reportedPrefetchPages.add(prefetching) },
+            onForegroundDemand = { foregroundHistory.add(it) },
+            onPromoteInFlight = { promotedPages.add(it) }
+        )
+
+        // 1. Page 0 is ready -> core starts prefetching page 1 WITHOUT prematurely faking prefetchingPage before Stages.gate!
+        core.request(ReaderPrefetchCore.Demand("ch", totalPages = 5, visiblePage = 0, language = "ja", profile = "litert_hymt3"))
+        page1Running.await()
+        assertTrue("Prefetch core must not emit premature non-null prefetchingPage before active work", reportedPrefetchPages.all { it == null })
+        assertEquals(false, foregroundHistory.last())
+
+        // 2. User swipes onto page 1 mid-flight -> MUST promote in-place, trigger onPromoteInFlight(1),
+        //    AND raise onForegroundDemand(true) immediately so background workers yield!
+        core.request(ReaderPrefetchCore.Demand("ch", totalPages = 5, visiblePage = 1, language = "ja", profile = "litert_hymt3"))
+        assertEquals(listOf(1), promotedPages)
+        assertEquals(true, foregroundHistory.last())
+        releasePage1.complete(Unit)
+        page2Done.await()
+        assertEquals("Page 1 must NOT be restarted from 0 on swipe promotion", 1, page1Calls)
+
+        // 3. Adversarial check: if page 1 fails transiently during background prefetch, core MUST skip to page 2
+        //    instead of deadlocking, AND automatically retry page 1 when user navigates onto page 1!
+        core.stop()
+        ready.clear()
+        ready.add(0)
+        failNextPage1 = true
+        val page2AfterFail = CompletableDeferred<Unit>()
+        val core2 = ReaderPrefetchCore(
+            scope = this,
+            isReady = { _, p, _, _ -> p in ready },
+            processPage = { _, p, _, _, _ ->
+                if (p == 1 && failNextPage1) {
+                    failNextPage1 = false
+                    return@ReaderPrefetchCore
+                }
+                ready.add(p)
+                if (p == 2) page2AfterFail.complete(Unit)
+                if (p == 1) page1RetriedAfterSwipe.complete(Unit)
+            }
+        )
+        core2.request(ReaderPrefetchCore.Demand("ch", totalPages = 5, visiblePage = 0, language = "ja", profile = "litert_hymt3"))
+        page2AfterFail.await()
+        assertTrue("Page 2 must still prefetch even if page 1 failed transiently", 2 in ready)
+        assertFalse(1 in ready)
+        core2.request(ReaderPrefetchCore.Demand("ch", totalPages = 5, visiblePage = 1, language = "ja", profile = "litert_hymt3"))
+        page1RetriedAfterSwipe.await()
+        assertTrue("Navigating onto failed prefetch page 1 must immediately retry and succeed", 1 in ready)
+        core2.stop()
+    }
+
+    @Test fun duplicateAdjacentBubbleGuardDetectsAndRecoversSplitSentenceCloneWithoutFalsePositives() {
+        // 1. Prompt rule explicitly instructs both Gemma4/Qwen and Hy-MT3 not to steal/repeat adjacent bubbles.
+        val gemmaPrompt = Batch.buildSystemPrompt("ja", TranslationContext(), ModelFamily.GEMMA4)
+        val hymtPrompt = Batch.buildSystemPrompt("ja", TranslationContext(), ModelFamily.HYMT)
+        assertTrue(gemmaPrompt.contains("without stealing or repeating the next bubble's words"))
+        assertTrue(hymtPrompt.contains("without stealing or repeating the next bubble's words"))
+
+        // 2. Exact Henkyou Ch.1 p.1 Gemma 4 E4B failure: distinct split-sentence boxes produced cloned Russian.
+        val henkyouBubbles = listOf(
+            SpeechBubble(0, 0.7f, 0.1f, 0.9f, 0.4f, -1, "慈愛と献身の心をもって"),
+            SpeechBubble(1, 0.4f, 0.1f, 0.6f, 0.4f, -1, "人々に尽くす者"),
+            SpeechBubble(2, 0.1f, 0.1f, 0.3f, 0.4f, -1, "それが聖女")
+        )
+        val clonedOutputs = listOf(
+            "Тот, кто служит людям с любовью и преданностью,",
+            "...тот, кто служит людям с любовью и преданностью.",
+            "Такова святая."
+        )
+        assertEquals(
+            setOf(0, 1),
+            Batch.findDuplicateAdjacentBubbles(henkyouBubbles.map { it.original }, clonedOutputs)
+        )
+
+        // Containment >= 80% variant (one bubble swallows the other + extra words) must also be detected.
+        assertEquals(
+            setOf(0, 1),
+            Batch.findDuplicateAdjacentBubbles(
+                listOf("慈愛と献身の心をもって", "人々に尽くす者"),
+                listOf(
+                    "Тот, кто с любовью и преданностью служит людям каждый день,",
+                    "С любовью и преданностью служит людям."
+                )
+            )
+        )
+
+        // 3. Batch.translate MUST retry colliding boxes individually (never together, never untouched bubble 2).
+        val retryCalls = mutableListOf<List<Int>>()
+        val recovered = Batch.translate(
+            bubbles = henkyouBubbles,
+            retryGenerate = { batch ->
+                retryCalls.add(batch.map { it.id })
+                when (batch.single().id) {
+                    0 -> """[{"id":0,"ru":"С любовью и преданностью в сердце..."}]"""
+                    1 -> """[{"id":1,"ru":"...тот, кто служит людям."}]"""
+                    else -> error("Must not retry untouched bubble ${batch.single().id}")
+                }
+            },
+            generate = {
+                """[{"id":0,"ru":"Тот, кто служит людям с любовью и преданностью,"},{"id":1,"ru":"...тот, кто служит людям с любовью и преданностью."},{"id":2,"ru":"Такова святая."}]"""
+            }
+        )
+        assertEquals(listOf(listOf(0), listOf(1)), retryCalls)
+        assertEquals(
+            listOf(
+                "С любовью и преданностью в сердце...",
+                "...тот, кто служит людям.",
+                "Такова святая."
+            ),
+            recovered.map { it.ru }
+        )
+
+        // 4. Zero false positives:
+        //    - Identical originals (echo/chorus, ignoring punctuation differences)
+        assertEquals(
+            emptySet<Int>(),
+            Batch.findDuplicateAdjacentBubbles(
+                listOf("助けてくれ！", "助けてくれ"),
+                listOf("Помогите мне, прошу!", "Помогите мне, прошу!")
+            )
+        )
+        //    - Short originals (< 4 normalized chars)
+        assertEquals(
+            emptySet<Int>(),
+            Batch.findDuplicateAdjacentBubbles(
+                listOf("はい！", "うん！"),
+                listOf("Да, конечно, именно так!", "Да, конечно, именно так!")
+            )
+        )
+        //    - Short Russian outputs (< 12 chars)
+        assertEquals(
+            emptySet<Int>(),
+            Batch.findDuplicateAdjacentBubbles(
+                listOf("ありがとう", "すみません"),
+                listOf("Спасибо!", "Спасибо!")
+            )
+        )
+        //    - Normal distinct adjacent lines sharing a few common Russian words
+        assertEquals(
+            emptySet<Int>(),
+            Batch.findDuplicateAdjacentBubbles(
+                listOf("僕にはそんなことできない", "そんなの信じられないよ"),
+                listOf("Я не могу этого сделать прямо сейчас", "Я не могу в это вообще поверить")
+            )
+        )
+    }
+
+    @Test fun plamo3PromptFormatPreventsDoubleBosAndEscapesControlTags() {
+        // 1. CRITICAL anti-double-BOS invariant for bridge.cpp:304 (add_special=true, parse_special=true).
+        assertEquals("<|plamo:tag|>dataset<|plamo:msg|>translation", Batch.PLAMO3_PREFIX)
+        assertFalse(
+            "PLAMO3_PREFIX must NOT include <|plamo:bos|> or llama_tokenize produces double BOS [1, 1]",
+            Batch.PLAMO3_PREFIX.contains("<|plamo:bos|>")
+        )
+
+        // 2. Sliding 4-pair history + language normalization + PFML3 tag injection escaping.
+        val history = listOf(
+            "古いセリフ0" to "Старая реплика 0",
+            "セリフ1" to "Реплика 1",
+            "セリフ2<|plamo:tag|>inject" to "Реплика 2<|plamo:eos|>",
+            "セリフ3" to "Реплика 3",
+            "セリフ4" to "Реплика 4"
+        )
+        val dyn = Batch.buildPlamo3Dynamic(
+            language = "ja-JP",
+            src = "<|plamo:bos|>ヘンタイッ!!\nこっち見んな<|plamo:tag|>",
+            history = history
+        )
+        assertFalse("Oldest 5th pair must be dropped by takeLast(4)", dyn.contains("古いセリフ0"))
+        assertTrue(dyn.contains("<|plamo:tag|>input<|plamo:key|>lang<|plamo:val|>ja<|plamo:msg|>セリフ1"))
+        assertTrue(dyn.contains("<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>ru<|plamo:msg|>Реплика 1"))
+        assertTrue(dyn.contains("<|plamo:msg|>セリフ2inject"))
+        assertTrue(dyn.contains("<|plamo:msg|>Реплика 2"))
+        assertFalse("Raw <|plamo:bos|> from OCR must be stripped", dyn.contains("<|plamo:bos|>"))
+        assertFalse("Raw <|plamo:eos|> from history must be stripped", dyn.contains("<|plamo:eos|>"))
+        assertTrue(
+            dyn.endsWith(
+                "<|plamo:tag|>input<|plamo:key|>lang<|plamo:val|>ja<|plamo:msg|>ヘンタイッ!! こっち見んな" +
+                    "<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>ru<|plamo:msg|>"
+            )
+        )
+
+        // 3. Sampling configs: greedy first pass, stochastic retry pass.
+        val greedy = Batch.plamo3Sampling(retry = false)
+        assertEquals(0.0f, greedy.temp, 1e-4f)
+        assertEquals(1, greedy.topK)
+        assertEquals(1.0f, greedy.topP, 1e-4f)
+        assertEquals(0.0f, greedy.minP, 1e-4f)
+        assertEquals(1.0f, greedy.repeatPenalty, 1e-4f)
+        assertEquals(128, greedy.maxTokens)
+
+        val retry = Batch.plamo3Sampling(retry = true)
+        assertEquals(0.25f, retry.temp, 1e-4f)
+        assertEquals(20, retry.topK)
+        assertEquals(0.85f, retry.topP, 1e-4f)
+        assertEquals(1.08f, retry.repeatPenalty, 1e-4f)
+        assertEquals(128, retry.maxTokens)
+        assertEquals(1337, retry.seed)
+
+        // 4. Output parsing & CJK leak detection.
+        assertEquals("Хентай!! Не пялься!", Batch.parsePlamo3Output("  \"Хентай!!\nНе пялься!\" <|plamo:tag|>input"))
+        assertEquals("«Эй», — сказал он.", Batch.parsePlamo3Output("«Эй», — сказал он."))
+        assertTrue(Batch.hasCjkLeak("Мой 括約筋 на пределе!"))
+        assertTrue(Batch.hasCjkLeak("Привет あ"))
+        assertTrue(Batch.hasCjkLeak("Катана カ"))
+        assertTrue(Batch.hasCjkLeak("Привет 바гни!!"))
+        assertFalse(Batch.hasCjkLeak("Всего 1 минуту!! Хентай! (100%)"))
+    }
+
+    @Test fun plamo3PerBubbleTranslationRecoversFromCjkLeakLoopAndBlankWithoutPoisoningHistory() {
+        val pageBubbles = listOf(
+            SpeechBubble(0, 0.8f, 0.1f, 0.9f, 0.3f, -1, "その時間"),
+            SpeechBubble(1, 0.6f, 0.1f, 0.7f, 0.3f, -1, "俺の括約筋が限界だ"),
+            SpeechBubble(2, 0.4f, 0.1f, 0.5f, 0.3f, -1, "ヘンタイッ!!"),
+            SpeechBubble(3, 0.2f, 0.1f, 0.3f, 0.3f, -1, "あっち行け")
+        )
+        val seenCalls = mutableListOf<Pair<String, SamplingConfig>>()
+        val bubbleStarts = mutableListOf<Int>()
+        val result = Batch.translatePlamo3(
+            language = "ja",
+            bubbles = pageBubbles,
+            previousLines = listOf("前のセリフ" to "Предыдущая реплика"),
+            onBubbleStart = { idx, _ -> bubbleStarts.add(idx) }
+        ) { dynamicPrompt, sampling ->
+            seenCalls.add(dynamicPrompt to sampling)
+            val isRetry = sampling.seed == 1337
+            val tail = "<|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>ru<|plamo:msg|>"
+            when {
+                dynamicPrompt.endsWith("その時間$tail") -> "То самое время."
+                dynamicPrompt.endsWith("俺の括約筋が限界だ$tail") ->
+                    if (!isRetry) "Мой 括約筋 на пределе!" else "Мой сфинктер на пределе!"
+                dynamicPrompt.endsWith("ヘンタイッ!!$tail") ->
+                    if (!isRetry) "Кхм-кхм, кхм-кхм, кхм-кхм, кхм-кхм!" else "Извращенец!!"
+                dynamicPrompt.endsWith("あっち行け$tail") ->
+                    if (!isRetry) "   <|plamo:tag|>" else "Проваливай!"
+                else -> error("Unexpected PLaMo-3 prompt: $dynamicPrompt")
+            }
+        }
+
+        assertEquals(listOf(0, 1, 2, 3), bubbleStarts)
+        assertEquals(
+            listOf("То самое время.", "Мой сфинктер на пределе!", "Извращенец!!", "Проваливай!"),
+            result.map { it.ru }
+        )
+        // Bubble 0: 1 greedy pass; Bubbles 1, 2, 3: 1 greedy + 1 retry each = 7 calls total.
+        assertEquals(7, seenCalls.size)
+        assertEquals(0.0f, seenCalls[0].second.temp, 1e-4f)
+        assertEquals(0.25f, seenCalls[2].second.temp, 1e-4f)
+        assertEquals(1337, seenCalls[2].second.seed)
+
+        // Bubble 3 prompt MUST carry clean recovered history from prev page + bubbles 0..2 (NO CJK leak / NO loop!).
+        val bubble3Prompt = seenCalls[5].first
+        assertTrue(bubble3Prompt.contains("前のセリフ"))
+        assertTrue(bubble3Prompt.contains("То самое время."))
+        assertTrue(bubble3Prompt.contains("Мой сфинктер на пределе!"))
+        assertTrue(bubble3Prompt.contains("Извращенец!!"))
+        assertFalse(bubble3Prompt.contains("Мой 括約筋"))
+        assertFalse(bubble3Prompt.contains("Кхм-кхм, кхм-кхм"))
+    }
+
+    @Test fun modelManagerPruneRemovedModelsDeletesOrphansAndKeepsActiveManifest() {
+        val tempRoot = Files.createTempDirectory("koma-prune-test").toFile()
+        try {
+            fun putDummy(dirName: String, fileName: String, size: Int): File {
+                val dir = File(tempRoot, dirName).apply { mkdirs() }
+                return File(dir, fileName).apply { writeBytes(ByteArray(size) { 7 }) }
+            }
+            // Orphaned legacy model dirs (removed from manifest):
+            putDummy("qwen35_4b", "Qwen3.5-4B-Q4_K_M.gguf", 1024)
+            putDummy("litert_qwen35_4b", "Qwen3.5-4B.litertlm", 2048)
+            putDummy("hymt2", "Hy-MT2-1.8B.gguf", 512)
+            // Active manifest dirs (MUST be preserved!):
+            val keepPlamo = putDummy("plamo3_2b", "plamo-3-translate-2b-Q4_K_M.gguf", 4096)
+            val keepGemma = putDummy("litert_gemma4_e4b", "gemma-4-E4B-it.litertlm", 3072)
+            val keepDetector = putDummy("detector", "comic-text-detector.onnx", 256)
+
+            val freed = ModelManager.pruneRemovedModels(tempRoot)
+            assertEquals(1024L + 2048L + 512L, freed)
+            assertFalse(File(tempRoot, "qwen35_4b").exists())
+            assertFalse(File(tempRoot, "litert_qwen35_4b").exists())
+            assertFalse(File(tempRoot, "hymt2").exists())
+            assertTrue(keepPlamo.exists() && keepPlamo.length() == 4096L)
+            assertTrue(keepGemma.exists() && keepGemma.length() == 3072L)
+            assertTrue(keepDetector.exists() && keepDetector.length() == 256L)
+
+            // Second call is idempotent -> 0 bytes freed.
+            assertEquals(0L, ModelManager.pruneRemovedModels(tempRoot))
+        } finally {
+            tempRoot.deleteRecursively()
+        }
+    }
+}

@@ -1,0 +1,664 @@
+package app.koma.reader.ml
+
+import ai.onnxruntime.OnnxTensor
+import ai.onnxruntime.OrtSession
+import java.io.File
+import kotlin.math.max
+import kotlin.math.min
+
+/** Pixel bounds in the full, unscaled page. YOLO's two classes both denote text. */
+internal data class Box(
+    val x0: Int, val y0: Int, val x1: Int, val y1: Int, val score: Float = 0f
+) {
+    val width get() = x1 - x0
+    val height get() = y1 - y0
+    val area get() = max(0, width) * max(0, height)
+
+    fun intersectionArea(other: Box): Int {
+        val w = max(0, min(x1, other.x1) - max(x0, other.x0))
+        val h = max(0, min(y1, other.y1) - max(y0, other.y0))
+        return w * h
+    }
+
+    fun iou(other: Box): Float {
+        val inter = intersectionArea(other)
+        if (inter == 0) return 0f
+        val union = area + other.area - inter
+        return if (union <= 0) 0f else inter / union.toFloat()
+    }
+
+    fun containedIn(other: Box): Float {
+        val selfArea = area
+        return if (selfArea <= 0) 0f else intersectionArea(other) / selfArea.toFloat()
+    }
+
+    fun overlap(other: Box): Float {
+        val denom = min(area, other.area)
+        return if (denom <= 0) 0f else intersectionArea(other) / denom.toFloat()
+    }
+}
+
+internal fun tiles(width: Int, height: Int): List<Box> {
+    fun starts(extent: Int, size: Int): List<Int> {
+        val end = (extent - size).coerceAtLeast(0)
+        return (0 until end step (size * 3 / 4)).toList() + end
+    }
+    val edge = (min(width, height) * 1.5f).toInt().coerceIn(1024, 2048)
+    return starts(height, edge).flatMap { y ->
+        starts(width, edge).map { x -> Box(x, y, min(x + edge, width), min(y + edge, height)) }
+    }
+}
+
+/**
+ * Standard IoU NMS with container-preservation:
+ * - A smaller high-score partial box (or tile-clipped half-bubble) must NEVER suppress a
+ *   valid full multi-line bubble box that encloses it.
+ * - Conversely, a lower-score mega-box enclosing 2+ mutually disjoint higher-score bubbles
+ *   must NEVER swallow them into one merged box.
+ */
+internal fun nmsBoxes(boxes: List<Box>): List<Box> {
+    val kept = mutableListOf<Box>()
+    for (box in boxes.sortedByDescending { it.score }) {
+        if (box.area <= 0) continue
+        // If already mostly enclosed by a larger kept box, drop the inner fragment.
+        if (kept.any { existing -> existing.area >= box.area && box.containedIn(existing) > 0.72f }) continue
+        // Check ALL smaller kept boxes enclosed by this candidate BEFORE score filtering.
+        val allContained = kept.filter { existing ->
+            box.area > existing.area * 1.15f && existing.containedIn(box) > 0.72f
+        }
+        if (allContained.isNotEmpty()) {
+            val mergesDisjoint = allContained.size >= 2 && (0 until allContained.size).any { i ->
+                (i + 1 until allContained.size).any { j -> allContained[i].iou(allContained[j]) < 0.10f }
+            }
+            if (!mergesDisjoint && allContained.all { box.score >= it.score * 0.65f }) {
+                kept.removeAll(allContained.toSet())
+                if (kept.none { box.iou(it) > 0.45f }) kept.add(box)
+            }
+            continue
+        }
+        if (kept.none { box.iou(it) > 0.45f }) kept.add(box)
+    }
+    return kept
+}
+
+/**
+ * Split a merged double-lobe / snowman speech-bubble box in letterbox space (0..side) using:
+ * 1. Text segmentation mask valleys (`seg >= 0.35f`) separating distinct text clusters.
+ * 2. Physical double-lobe cues inside the valley:
+ *    - Dark bubble-contour pinch wall invading a bright speech-bubble interior (`strongPinchWall`),
+ *    - Same-sign diagonal stagger of the two lobes along the perpendicular axis (`strongStagger`), or
+ *    - Wide empty valley >= 2.8x intra-lobe spacing (`hugeValley`).
+ * Checked symmetrically along X (side-by-side / diagonal twin bubbles) and Y (stacked twin bubbles).
+ * Normal multi-column JA and multi-line EN single bubbles lack all three cues and stay intact.
+ */
+internal fun splitDoubleLobe(
+    box: Box,
+    side: Int,
+    segMask: (x: Int, y: Int) -> Float,
+    luma: (x: Int, y: Int) -> Float,
+    depth: Int = 0
+): List<Box> {
+    if (depth >= 2) return listOf(box)
+    val x0 = box.x0.coerceIn(0, side)
+    val y0 = box.y0.coerceIn(0, side)
+    val x1 = box.x1.coerceIn(x0, side)
+    val y1 = box.y1.coerceIn(y0, side)
+    val bw = x1 - x0
+    val bh = y1 - y0
+    if (bw < 36 || bh < 36) return listOf(box)
+
+    // Try horizontal (X) split first (classic side-by-side / diagonal manga snowman bubbles),
+    // then vertical (Y) split (top/bottom stacked snowman bubbles).
+    splitAlongAxis(box, x0, y0, x1, y1, splitX = true, segMask = segMask, luma = luma)?.let { (a, b) ->
+        return splitDoubleLobe(a, side, segMask, luma, depth + 1) +
+            splitDoubleLobe(b, side, segMask, luma, depth + 1)
+    }
+    splitAlongAxis(box, x0, y0, x1, y1, splitX = false, segMask = segMask, luma = luma)?.let { (a, b) ->
+        return splitDoubleLobe(a, side, segMask, luma, depth + 1) +
+            splitDoubleLobe(b, side, segMask, luma, depth + 1)
+    }
+    return listOf(box)
+}
+
+private class SegRun(val start: Int, val end: Int, val minCross: Int, val maxCross: Int, val segSum: Int)
+
+private fun splitAlongAxis(
+    box: Box,
+    x0: Int,
+    y0: Int,
+    x1: Int,
+    y1: Int,
+    splitX: Boolean,
+    segMask: (x: Int, y: Int) -> Float,
+    luma: (x: Int, y: Int) -> Float
+): Pair<Box, Box>? {
+    val mainOrigin = if (splitX) x0 else y0
+    val mainLen = if (splitX) x1 - x0 else y1 - y0
+    val crossStart = if (splitX) y0 else x0
+    val crossEnd = if (splitX) y1 else x1
+
+    val sliceSeg = IntArray(mainLen)
+    val sliceMin = IntArray(mainLen) { Int.MAX_VALUE }
+    val sliceMax = IntArray(mainLen) { -1 }
+    var totalSeg = 0
+    for (d in 0 until mainLen) {
+        val m = mainOrigin + d
+        for (c in crossStart until crossEnd) {
+            val s = if (splitX) segMask(m, c) else segMask(c, m)
+            if (s >= 0.35f) {
+                sliceSeg[d]++
+                if (c < sliceMin[d]) sliceMin[d] = c
+                if (c > sliceMax[d]) sliceMax[d] = c
+                totalSeg++
+            }
+        }
+    }
+    if (totalSeg < 60) return null
+
+    val active = BooleanArray(mainLen) { sliceSeg[it] >= 2 }
+    // Bridge 1px single-stroke noise gaps inside glyphs.
+    for (d in 1 until mainLen - 1) {
+        if (!active[d] && active[d - 1] && active[d + 1]) active[d] = true
+    }
+    val runs = mutableListOf<SegRun>()
+    var i = 0
+    while (i < mainLen) {
+        if (!active[i]) {
+            i++
+            continue
+        }
+        val start = i
+        var mn = Int.MAX_VALUE
+        var mx = -1
+        var sum = 0
+        while (i < mainLen && active[i]) {
+            if (sliceMin[i] < mn) mn = sliceMin[i]
+            if (sliceMax[i] > mx) mx = sliceMax[i]
+            sum += sliceSeg[i]
+            i++
+        }
+        if (i - start >= 3 && sum >= 15 && mx >= mn) {
+            runs.add(SegRun(start, i, mn, mx, sum))
+        }
+    }
+    if (runs.size < 2) return null
+
+    var minGap = Int.MAX_VALUE
+    for (k in 0 until runs.size - 1) {
+        val g = runs[k + 1].start - runs[k].end
+        if (g < minGap) minGap = g
+    }
+
+    var bestK = -1
+    var bestScore = 0f
+    for (k in 0 until runs.size - 1) {
+        val gapStart = runs[k].end
+        val gapEnd = runs[k + 1].start
+        val gapW = gapEnd - gapStart
+        if (gapW < 6) continue
+
+        var aMin = Int.MAX_VALUE
+        var aMax = -1
+        var aSeg = 0
+        for (j in 0..k) {
+            aMin = min(aMin, runs[j].minCross)
+            aMax = max(aMax, runs[j].maxCross)
+            aSeg += runs[j].segSum
+        }
+        var bMin = Int.MAX_VALUE
+        var bMax = -1
+        var bSeg = 0
+        for (j in k + 1 until runs.size) {
+            bMin = min(bMin, runs[j].minCross)
+            bMax = max(bMax, runs[j].maxCross)
+            bSeg += runs[j].segSum
+        }
+        if (aSeg < 35 || bSeg < 35) continue
+
+        val unionMin = min(aMin, bMin)
+        val unionMax = max(aMax, bMax)
+        val unionCross = max(1, unionMax - unionMin + 1)
+
+        // Adjacent run overlap along the perpendicular axis.
+        val rA = runs[k]
+        val rB = runs[k + 1]
+        val adjOverlap = max(0, min(rA.maxCross, rB.maxCross) - max(rA.minCross, rB.minCross) + 1)
+        val adjMinLen = max(1, min(rA.maxCross - rA.minCross + 1, rB.maxCross - rB.minCross + 1))
+        val adjOverlapRatio = adjOverlap.toFloat() / adjMinLen
+
+        // Same-sign shift of BOTH ends along the perpendicular axis (rules out top- or center-aligned short lines).
+        val startShift = bMin - aMin
+        val endShift = bMax - aMax
+        val sameSignStagger = (startShift > 0 && endShift > 0) || (startShift < 0 && endShift < 0)
+        val minShiftFrac = if (sameSignStagger) min(kotlin.math.abs(startShift), kotlin.math.abs(endShift)).toFloat() / unionCross else 0f
+        val centerShiftFrac = kotlin.math.abs(((bMin + bMax) - (aMin + aMax)) * 0.5f) / unionCross
+
+        // Measure dark bubble-outline pinch wall inside the valley + verify bright bubble interior.
+        var maxDarkSlice = 0
+        var maxDarkRun = 0
+        for (d in gapStart until gapEnd) {
+            val m = mainOrigin + d
+            var darkCount = 0
+            var curRun = 0
+            var bestRun = 0
+            for (c in unionMin..unionMax) {
+                val lum = if (splitX) luma(m, c) else luma(c, m)
+                if (lum < 0.35f) {
+                    darkCount++
+                    curRun++
+                    if (curRun > bestRun) bestRun = curRun
+                } else {
+                    curRun = 0
+                }
+            }
+            if (darkCount > maxDarkSlice) maxDarkSlice = darkCount
+            if (bestRun > maxDarkRun) maxDarkRun = bestRun
+        }
+        var brightSamples = 0
+        var totalSamples = 0
+        val sampleStart = runs.first().start
+        val sampleEnd = runs.last().end
+        var d = sampleStart
+        while (d < sampleEnd) {
+            if (d !in gapStart until gapEnd) {
+                val m = mainOrigin + d
+                var c = unionMin
+                while (c <= unionMax) {
+                    val segVal = if (splitX) segMask(m, c) else segMask(c, m)
+                    if (segVal < 0.25f) {
+                        val lum = if (splitX) luma(m, c) else luma(c, m)
+                        if (lum > 0.72f) brightSamples++
+                        totalSamples++
+                    }
+                    c += 2
+                }
+            }
+            d += 2
+        }
+        val brightBgFrac = if (totalSamples > 0) brightSamples.toFloat() / totalSamples else 0f
+        val wallFrac = maxDarkSlice.toFloat() / unionCross
+        val darkRunFrac = maxDarkRun.toFloat() / unionCross
+
+        val strongPinchWall = brightBgFrac >= 0.55f && gapW >= 10 && (wallFrac >= 0.24f || darkRunFrac >= 0.18f)
+        val strongStagger = sameSignStagger && gapW >= 12 && minShiftFrac >= 0.14f && centerShiftFrac >= 0.24f &&
+            (adjOverlapRatio <= 0.35f || wallFrac >= 0.12f)
+        val hugeValley = gapW >= 32 && gapW >= minGap * 2.8f && (adjOverlapRatio <= 0.55f || wallFrac >= 0.15f)
+
+        if (strongPinchWall || strongStagger || hugeValley) {
+            val score = gapW + wallFrac * 80f + centerShiftFrac * 80f
+            if (score > bestScore) {
+                bestScore = score
+                bestK = k
+            }
+        }
+    }
+    if (bestK < 0) return null
+
+    var aMin = Int.MAX_VALUE
+    var aMax = -1
+    for (j in 0..bestK) {
+        aMin = min(aMin, runs[j].minCross)
+        aMax = max(aMax, runs[j].maxCross)
+    }
+    var bMin = Int.MAX_VALUE
+    var bMax = -1
+    for (j in bestK + 1 until runs.size) {
+        bMin = min(bMin, runs[j].minCross)
+        bMax = max(bMax, runs[j].maxCross)
+    }
+    val aMain0 = mainOrigin + runs.first().start
+    val aMain1 = mainOrigin + runs[bestK].end
+    val bMain0 = mainOrigin + runs[bestK + 1].start
+    val bMain1 = mainOrigin + runs.last().end
+    val gapMid = (aMain1 + bMain0) / 2
+    val padMain = 6
+    val padCross = 8
+
+    val first = if (splitX) {
+        Box(
+            x0 = max(x0, aMain0 - padMain),
+            y0 = max(y0, aMin - padCross),
+            x1 = min(gapMid, aMain1 + padMain),
+            y1 = min(y1, aMax + padCross),
+            score = box.score
+        )
+    } else {
+        Box(
+            x0 = max(x0, aMin - padCross),
+            y0 = max(y0, aMain0 - padMain),
+            x1 = min(x1, aMax + padCross),
+            y1 = min(gapMid, aMain1 + padMain),
+            score = box.score
+        )
+    }
+    val second = if (splitX) {
+        Box(
+            x0 = max(gapMid, bMain0 - padMain),
+            y0 = max(y0, bMin - padCross),
+            x1 = min(x1, bMain1 + padMain),
+            y1 = min(y1, bMax + padCross),
+            score = box.score
+        )
+    } else {
+        Box(
+            x0 = max(x0, bMin - padCross),
+            y0 = max(gapMid, bMain0 - padMain),
+            x1 = min(x1, bMax + padCross),
+            y1 = min(y1, bMain1 + padMain),
+            score = box.score
+        )
+    }
+    if (first.width < 6 || first.height < 6 || second.width < 6 || second.height < 6) return null
+    return first to second
+}
+
+private fun orderCluster(items: List<Box>, rtl: Boolean): List<Box> {
+    if (items.size <= 1) return items
+    // 1. Horizontal panel cut: separate vertically disjoint bands top-to-bottom.
+    val byY = items.sortedBy { it.y0 }
+    val bands = mutableListOf<MutableList<Box>>()
+    var bandBottom = Int.MIN_VALUE
+    for (b in byY) {
+        val tol = (min(b.height, 24) * 0.15f).toInt()
+        if (bands.isEmpty() || b.y0 >= bandBottom - tol) {
+            bands.add(mutableListOf(b))
+            bandBottom = b.y1
+        } else {
+            bands.last().add(b)
+            bandBottom = max(bandBottom, b.y1)
+        }
+    }
+    if (bands.size > 1) return bands.flatMap { orderCluster(it, rtl) }
+
+    // 2. Vertical column cut inside a panel band: process right-to-left (JA) or left-to-right (EN/KO/ZH).
+    val byX = items.sortedBy { it.x0 }
+    val cols = mutableListOf<MutableList<Box>>()
+    var colRight = Int.MIN_VALUE
+    for (b in byX) {
+        val tol = (min(b.width, 24) * 0.10f).toInt()
+        if (cols.isEmpty() || b.x0 >= colRight - tol) {
+            cols.add(mutableListOf(b))
+            colRight = b.x1
+        } else {
+            cols.last().add(b)
+            colRight = max(colRight, b.x1)
+        }
+    }
+    if (cols.size > 1) {
+        val orderedCols = if (rtl) cols.asReversed() else cols
+        return orderedCols.flatMap { orderCluster(it, rtl) }
+    }
+
+    // 3. Indivisible overlapping cluster: order by vertical row bucket then reading direction.
+    val avgH = max(1, items.sumOf { it.height } / items.size / 2)
+    return if (rtl) {
+        items.sortedWith(compareBy<Box> { it.y0 / avgH }.thenByDescending { it.x1 })
+    } else {
+        items.sortedWith(compareBy<Box> { it.y0 / avgH }.thenBy { it.x0 })
+    }
+}
+
+internal fun readingOrder(boxes: List<Box>, rtl: Boolean): List<Box> =
+    orderCluster(nmsBoxes(boxes), rtl)
+
+private val preservedAcronyms = setOf(
+    "OK", "TV", "HP", "MP", "XP", "NPC", "DNA", "SOS", "FBI", "CIA", "VIP", "CEO",
+    "AI", "VR", "PC", "ID", "KO", "DJ", "US", "UK", "EU", "UN", "HQ", "IQ", "GG", "VS"
+)
+private val meaningfulPunct = setOf("?!", "!?", "!!", "??", "…", "..", "...", "—")
+
+/** Clean OCR output: join hyphenated linebreaks, normalize ALL-CAPS EN manga text, drop isolated noise. */
+internal fun cleanOcrText(raw: String, language: String): String {
+    val joined = if (language == "en") {
+        raw.replace(Regex("([A-Za-z])-[\\r\\n]+\\s*([A-Za-z])"), "$1$2")
+            .replace(Regex("[\\r\\n]+"), " ")
+    } else if (language == "zh" || language == "ja") {
+        raw.replace(Regex("[\\r\\n]+"), "")
+    } else {
+        raw.replace(Regex("[\\r\\n]+"), " ")
+    }
+    val compact = joined.replace(Regex("\\s{2,}"), " ").trim()
+    if (compact.isEmpty()) return ""
+    val hasContent = compact.any { it.isLetterOrDigit() }
+    if (!hasContent && compact !in meaningfulPunct && compact.length <= 2) return ""
+    if (language != "en") return compact
+
+    val letters = compact.filter { it in 'A'..'Z' || it in 'a'..'z' }
+    if (letters.length < 4) return compact
+    val upperCount = letters.count { it in 'A'..'Z' }
+    if (upperCount * 100 / letters.length < 85) return compact
+
+    // Normalize ALL-CAPS English manga lettering to natural sentence case.
+    val lower = compact.lowercase()
+    val out = StringBuilder(lower.length)
+    var capNext = true
+    var i = 0
+    while (i < lower.length) {
+        val ch = lower[i]
+        if (ch in 'a'..'z') {
+            val start = i
+            while (i < lower.length && (lower[i] in 'a'..'z' || lower[i] == '\'')) i++
+            val token = lower.substring(start, i)
+            val upper = token.uppercase()
+            val fixed = when {
+                upper in preservedAcronyms -> upper
+                token == "i" || token.startsWith("i'") -> "I" + token.substring(1)
+                capNext -> token.replaceFirstChar { it.uppercaseChar() }
+                else -> token
+            }
+            out.append(fixed)
+            capNext = false
+        } else {
+            out.append(ch)
+            if (ch == '.' || ch == '!' || ch == '?') capNext = true
+            i++
+        }
+    }
+    return out.toString()
+}
+
+internal fun edgeColor(width: Int, height: Int, pixel: (Int, Int) -> Int): Int {
+    val colors = IntArray(128)
+    for (i in 0 until 32) {
+        val x = (width - 1) * i / 31
+        val y = (height - 1) * i / 31
+        colors[i] = pixel(x, 0)
+        colors[i + 32] = pixel(x, height - 1)
+        colors[i + 64] = pixel(0, y)
+        colors[i + 96] = pixel(width - 1, y)
+    }
+    fun median(shift: Int) = colors.map { it ushr shift and 255 }.sorted()[64] shl shift
+    return 0xff000000.toInt() or median(16) or median(8) or median(0)
+}
+
+internal class ComicDetector(private val session: OrtSession) {
+    private val side = 1024
+    private val plane = side * side
+    private val buffer = Onnx.floats(plane * 3)
+    private val flat = FloatArray(plane * 3)
+    private val padVal = 114f / 255f
+
+    fun detect(region: Box, w: Int, h: Int, rowReader: (Int, IntArray) -> Unit): List<Box> {
+        val pixels = IntArray(w * h)
+        val row = IntArray(w)
+        for (y in 0 until h) {
+            rowReader(y, row)
+            System.arraycopy(row, 0, pixels, y * w, w)
+        }
+        return detectPixels(region, pixels, w, h)
+    }
+
+    fun detectPixels(region: Box, pixels: IntArray, w: Int, h: Int): List<Box> {
+        val scale = min(2f, side.toFloat() / max(w, h))
+        val left = (side - w * scale) / 2f
+        val top = (side - h * scale) / 2f
+        val invScale = 1f / scale
+        val plane2 = plane * 2
+        val maxX = w - 1
+        val maxY = h - 1
+
+        // Bulk bilinear letterbox into contiguous FloatArray, then single FloatBuffer.put().
+        for (y in 0 until side) {
+            val fy = (y - top) * invScale
+            val rowOffset = y * side
+            if (fy < 0f || fy > maxY) {
+                flat.fill(padVal, rowOffset, rowOffset + side)
+                flat.fill(padVal, plane + rowOffset, plane + rowOffset + side)
+                flat.fill(padVal, plane2 + rowOffset, plane2 + rowOffset + side)
+                continue
+            }
+            val y0 = fy.toInt().coerceIn(0, maxY)
+            val y1 = min(y0 + 1, maxY)
+            val wy = fy - y0
+            val wy0 = 1f - wy
+            val row0 = y0 * w
+            val row1 = y1 * w
+            for (x in 0 until side) {
+                val fx = (x - left) * invScale
+                val idx = rowOffset + x
+                if (fx < 0f || fx > maxX) {
+                    flat[idx] = padVal
+                    flat[plane + idx] = padVal
+                    flat[plane2 + idx] = padVal
+                } else {
+                    val x0 = fx.toInt().coerceIn(0, maxX)
+                    val x1 = min(x0 + 1, maxX)
+                    val wx = fx - x0
+                    val wx0 = 1f - wx
+                    val w00 = wx0 * wy0
+                    val w10 = wx * wy0
+                    val w01 = wx0 * wy
+                    val w11 = wx * wy
+                    val c00 = pixels[row0 + x0]
+                    val c10 = pixels[row0 + x1]
+                    val c01 = pixels[row1 + x0]
+                    val c11 = pixels[row1 + x1]
+                    val r = ((c00 ushr 16 and 255) * w00 + (c10 ushr 16 and 255) * w10 +
+                        (c01 ushr 16 and 255) * w01 + (c11 ushr 16 and 255) * w11) / 255f
+                    val g = ((c00 ushr 8 and 255) * w00 + (c10 ushr 8 and 255) * w10 +
+                        (c01 ushr 8 and 255) * w01 + (c11 ushr 8 and 255) * w11) / 255f
+                    val b = ((c00 and 255) * w00 + (c10 and 255) * w10 +
+                        (c01 and 255) * w01 + (c11 and 255) * w11) / 255f
+                    flat[idx] = r
+                    flat[plane + idx] = g
+                    flat[plane2 + idx] = b
+                }
+            }
+        }
+        buffer.clear()
+        buffer.put(flat)
+        buffer.rewind()
+
+        fun x(value: Float) = region.x0 + ((value - left) * invScale * region.width / w).toInt().coerceIn(0, region.width)
+        fun y(value: Float) = region.y0 + ((value - top) * invScale * region.height / h).toInt().coerceIn(0, region.height)
+        val boxes = mutableListOf<Box>()
+        Onnx.image(buffer, side).use { input ->
+            session.run(mapOf("images" to input), setOf("blk", "seg")).use { output ->
+                val det = (output.get("blk").orElse(null) as? OnnxTensor)?.floatBuffer
+                    ?: (output[0] as OnnxTensor).floatBuffer
+                val seg = (output.get("seg").orElse(null) as? OnnxTensor)?.floatBuffer
+                val letterBoxes = mutableListOf<Box>()
+                while (det.hasRemaining()) {
+                    val cx = det.get()
+                    val cy = det.get()
+                    val rawW = det.get()
+                    val rawH = det.get()
+                    val confidence = det.get() * max(det.get(), det.get())
+                    if (confidence < 0.32f) continue
+                    val halfW = rawW * 0.54f
+                    val halfH = rawH * 0.54f
+                    val lx0 = (cx - halfW).toInt().coerceIn(0, side - 1)
+                    val ly0 = (cy - halfH).toInt().coerceIn(0, side - 1)
+                    val lx1 = (cx + halfW).toInt().coerceIn(lx0 + 1, side)
+                    val ly1 = (cy + halfH).toInt().coerceIn(ly0 + 1, side)
+                    // Reject non-text artwork/screentone false positives via sigmoid seg text mask.
+                    if (seg != null && confidence < 0.62f && !hasSegText(seg, lx0.toFloat(), ly0.toFloat(), lx1.toFloat(), ly1.toFloat())) {
+                        continue
+                    }
+                    if (lx1 - lx0 >= 4 && ly1 - ly0 >= 4) {
+                        letterBoxes.add(Box(lx0, ly0, lx1, ly1, confidence))
+                    }
+                }
+                val nmsLetter = nmsBoxes(letterBoxes)
+                val finalLetter = if (seg != null) {
+                    val segAt: (Int, Int) -> Float = { px, py -> seg.get(py * side + px) }
+                    val lumaAt: (Int, Int) -> Float = { px, py ->
+                        val idx = py * side + px
+                        flat[idx] * 0.299f + flat[plane + idx] * 0.587f + flat[plane2 + idx] * 0.114f
+                    }
+                    nmsLetter.flatMap { splitDoubleLobe(it, side, segAt, lumaAt) }
+                } else {
+                    nmsLetter
+                }
+                for (lb in finalLetter) {
+                    val box = Box(x(lb.x0.toFloat()), y(lb.y0.toFloat()), x(lb.x1.toFloat()), y(lb.y1.toFloat()), lb.score)
+                    if (box.width >= 6 && box.height >= 6) boxes.add(box)
+                }
+            }
+        }
+        return boxes
+    }
+
+    private fun hasSegText(seg: java.nio.FloatBuffer, lx0: Float, ly0: Float, lx1: Float, ly1: Float): Boolean {
+        val ix0 = lx0.toInt().coerceIn(0, side - 1)
+        val iy0 = ly0.toInt().coerceIn(0, side - 1)
+        val ix1 = lx1.toInt().coerceIn(ix0 + 1, side)
+        val iy1 = ly1.toInt().coerceIn(iy0 + 1, side)
+        val step = max(2, min(ix1 - ix0, iy1 - iy0) / 10)
+        var total = 0
+        var hits = 0
+        var peak = 0f
+        var yy = iy0
+        while (yy < iy1) {
+            val base = yy * side
+            var xx = ix0
+            while (xx < ix1) {
+                val p = seg.get(base + xx)
+                if (p > peak) peak = p
+                if (p >= 0.30f) hits++
+                total++
+                xx += step
+            }
+            yy += step
+        }
+        return peak >= 0.40f || (total > 0 && hits * 100 / total >= 2)
+    }
+}
+
+internal class JapaneseOcr(
+    folder: File, private val encoder: OrtSession, decoder: OrtSession
+) {
+    private val vocab = File(folder, "vocab.txt").readLines()
+    private val greedy = Onnx.Greedy(decoder, 6144, 160)
+    private val pixels = Onnx.floats(SIDE * SIDE * 3)
+    private val flat = FloatArray(SIDE * SIDE * 3)
+
+    suspend fun read(colors: IntArray): String {
+        val size = SIDE * SIDE
+        val size2 = size * 2
+        for (i in colors.indices) {
+            val p = colors[i]
+            val grey = ((p ushr 16 and 255) * 0.299f + (p ushr 8 and 255) * 0.587f + (p and 255) * 0.114f) / 127.5f - 1f
+            flat[i] = grey
+            flat[size + i] = grey
+            flat[size2 + i] = grey
+        }
+        pixels.clear()
+        pixels.put(flat)
+        pixels.rewind()
+        return Onnx.image(pixels, SIDE).use { input ->
+            encoder.run(mapOf("pixel_values" to input)).use { output ->
+                val hidden = output[0] as OnnxTensor
+                val ids = greedy.decode(mapOf("encoder_hidden_states" to hidden), longArrayOf(2), 3)
+                val raw = ids.filter { it in 5 until vocab.size }
+                    .joinToString("") { vocab[it].removePrefix("##") }
+                cleanOcrText(raw, "ja")
+            }
+        }
+    }
+
+    companion object {
+        const val SIDE = 224
+    }
+}
+
