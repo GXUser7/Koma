@@ -3,6 +3,14 @@
         <item name="android:windowNoTitle">true</item>
         <item name="android:windowActionBar">false</item>
         <item name="android:windowBackground">?android:colorBackground</item>
+        <item name="android:dialogTheme">@style/KomaDialogTheme</item>
+    </style>
+    <style name="KomaDialogTheme" parent="android:style/Theme.Material.Light.Dialog">
+        <item name="android:windowAnimationStyle">@style/KomaDialogMotion</item>
+    </style>
+    <style name="KomaDialogMotion">
+        <item name="android:windowEnterAnimation">@anim/dialog_enter</item>
+        <item name="android:windowExitAnimation">@anim/dialog_exit</item>
     </style>
 </resources>
 

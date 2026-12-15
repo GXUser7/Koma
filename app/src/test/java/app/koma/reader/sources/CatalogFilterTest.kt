@@ -260,6 +260,55 @@ class CatalogFilterTest {
         assertEquals(listOf("Vinland Saga"), filtered.map { it.title })
     }
 
+    @Test fun shikimoriPagesUsePublicRankingAndResolveToReadableSource() = runBlocking {
+        val sources = recorded { req ->
+            when (req.url.host) {
+                "shikimori.io" -> {
+                    assertEquals("/api/mangas", req.url.encodedPath)
+                    assertEquals("2", req.url.queryParameter("page"))
+                    assertEquals("ranked", req.url.queryParameter("order"))
+                    assertNull(req.header("Authorization"))
+                    """[{"id":2,"name":"Berserk","russian":"Берсерк","kind":"manga","aired_on":"1989-08-25",
+                        "image":{"original":"/system/mangas/original/2.jpg"},"score":"9.46","url":"/mangas/2-berserk"}]"""
+                }
+                "api.mangadex.org" -> """{"data":[{"id":"dex-2","attributes":{
+                    "title":{"en":"Berserk"},"year":1989,"links":{"mal":"2","al":"30002"}}}]}"""
+                else -> throw IOException("Unexpected host")
+            }
+        }
+        val item = sources.recommendations("shikimori", 1).single()
+        assertEquals("Берсерк", item.title)
+        assertEquals("https://shikimori.io/system/mangas/original/2.jpg", item.cover)
+        assertEquals(1989, item.year)
+        assertEquals(9.46, item.rating!!, 0.001)
+        val match = sources.resolve(item, listOf("mangadex"))
+        assertEquals("mangadex:dex-2", match.key)
+        assertEquals(2, match.malId)
+        assertEquals(30002, match.anilistId)
+    }
+
+    @Test fun homeGoesBeyondPriorityAndReusesCachedPagesWhenOffline() = runBlocking {
+        val dao = FakeKomaDao()
+        val calls = ConcurrentHashMap.newKeySet<String>()
+        val sources = recorded { req ->
+            calls.add(req.url.host)
+            if (req.url.host != "shikimori.io") throw IOException("Offline")
+            (1..22).joinToString(",", "[", "]") { id ->
+                """{"id":$id,"name":"Real $id","kind":"manga","image":{"original":"/cover/$id.jpg"}}"""
+            }
+        }
+        val first = RecommendationEngine(sources, dao).openHome(listOf("mangadex"), emptyMap(), false) {}.second
+        assertTrue(calls.size > 10)
+        assertTrue("graphql.anilist.co" in calls)
+        assertTrue("api.mangadex.org" in calls)
+        assertEquals(8, first.hero.size)
+        assertEquals(14, first.recommendations.size)
+        val offline = RecommendationEngine(recorded { throw IOException("Offline") }, dao)
+        val cached = offline.openHome(listOf("mangadex"), emptyMap(), true) {}.second
+        assertEquals(first.hero, cached.hero)
+        assertEquals(first.recommendations, cached.recommendations)
+    }
+
     @Test fun loadHomeFallsBackWhenAniListFailsAndCachesShelves() = runBlocking {
         val dao = FakeKomaDao(
             items = listOf(

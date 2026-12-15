@@ -68,6 +68,38 @@ class Sources internal constructor(private val client: OkHttpClient) {
     suspend fun trending() = selection(true)
     suspend fun popular() = selection(false)
 
+    // Public catalogues only. Tracker credentials and reading history stay out of these requests.
+    internal suspend fun recommendations(id: String, page: Int): List<Manga> = when (id) {
+        "shikimori" -> shikimori(page)
+        "anilist" -> aniListBrowse(SearchFilter(), page)
+        else -> source(id).browse(SearchFilter(), page)
+    }
+
+    private suspend fun shikimori(page: Int): List<Manga> {
+        val base = "https://shikimori.io".toHttpUrl()
+        val url = base.newBuilder().addPathSegments("api/mangas")
+            .addQueryParameter("order", "ranked")
+            .addQueryParameter("safe", "true")
+            .addQueryParameter("page", (page + 1).toString())
+            .addQueryParameter("limit", "24").build()
+        return client.fetch(Request.Builder().url(url).header("Accept", "application/json").build()) { response ->
+            JSONArray(response.body.string()).objects().mapNotNull { row ->
+                val id = row.optInt("id").takeIf { it > 0 } ?: return@mapNotNull null
+                if (row.string("kind") in setOf("novel", "light_novel")) return@mapNotNull null
+                val names = listOfNotNull(row.string("russian"), row.string("name")).distinct()
+                val cover = row.optJSONObject("image")?.string("original") ?: return@mapNotNull null
+                Manga(
+                    id = id.toString(), sourceId = "shikimori", malId = id,
+                    title = names.firstOrNull() ?: return@mapNotNull null, aliases = names.drop(1),
+                    year = row.string("aired_on")?.take(4)?.toIntOrNull(),
+                    rating = row.optDouble("score").takeIf { it in 0.01..10.0 },
+                    cover = base.resolve(cover)?.toString() ?: return@mapNotNull null,
+                    url = row.string("url")?.let { base.resolve(it) }?.toString().orEmpty()
+                )
+            }
+        }
+    }
+
     suspend fun browse(filter: SearchFilter, page: Int = 0): List<Manga> =
         browse(filter, listOf("mangadex", "remanga"), page, null)
 
@@ -455,7 +487,7 @@ class Sources internal constructor(private val client: OkHttpClient) {
     }
 
     suspend fun resolve(manga: Manga, priority: List<String>): Manga {
-        if (manga.sourceId != "anilist") return manga
+        if (!manga.needsSource) return manga
         var verification: VerificationRequired? = null
         var lastError: Exception? = null
         val queries = (listOf(manga.title) + manga.aliases).distinctBy(::normalized)
@@ -474,7 +506,7 @@ class Sources internal constructor(private val client: OkHttpClient) {
                 }
                 val match = matchTitle(manga, names, results) ?: continue
                 return match.copy(
-                    anilistId = manga.anilistId, malId = manga.malId ?: match.malId,
+                    anilistId = manga.anilistId ?: match.anilistId, malId = manga.malId ?: match.malId,
                     cover = match.cover.ifBlank { manga.cover },
                     year = match.year ?: manga.year, rating = match.rating ?: manga.rating
                 )
@@ -508,6 +540,8 @@ class Sources internal constructor(private val client: OkHttpClient) {
         }
     }
 }
+
+internal val Manga.needsSource: Boolean get() = sourceId == "anilist" || sourceId == "shikimori"
 
 private fun normalized(text: String): String =
     Normalizer.normalize(text, Normalizer.Form.NFKC).lowercase().filter(Char::isLetterOrDigit)

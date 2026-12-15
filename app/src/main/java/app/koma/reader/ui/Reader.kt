@@ -3,6 +3,7 @@
 package app.koma.reader.ui
 
 import androidx.compose.animation.*
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.interaction.*
 import androidx.compose.foundation.layout.*
@@ -38,6 +39,8 @@ import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.*
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.*
 import androidx.compose.ui.text.style.TextAlign
 import app.koma.reader.ml.*
@@ -52,6 +55,34 @@ import me.saket.telephoto.zoomable.spatial.CoordinateSpace
 import me.saket.telephoto.zoomable.spatial.isSpecified
 
 private var readerNotifAutoPrompted = false
+
+@Composable
+internal fun ReaderOverlay(
+    visible: Boolean,
+    edge: FocusDockSide,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit
+) {
+    val density = LocalDensity.current
+    val direction = LocalLayoutDirection.current
+    val bars = WindowInsets.systemBars
+    // Include the gap around the floating card and its shadow in the travel distance.
+    val margin = with(density) { 20.dp.roundToPx() }
+    val offset: (IntSize) -> IntOffset = { size ->
+        when (edge) {
+            FocusDockSide.LEFT -> IntOffset(-size.width - bars.getLeft(density, direction) - margin, 0)
+            FocusDockSide.RIGHT -> IntOffset(size.width + bars.getRight(density, direction) + margin, 0)
+            FocusDockSide.TOP -> IntOffset(0, -size.height - bars.getTop(density) - margin)
+            else -> IntOffset(0, size.height + bars.getBottom(density) + margin)
+        }
+    }
+    AnimatedVisibility(
+        visible = visible,
+        modifier = modifier,
+        enter = slideIn(tween(200), offset),
+        exit = slideOut(tween(160), offset)
+    ) { content() }
+}
 
 @Composable
 fun Reader(book: Reading) {
@@ -291,11 +322,7 @@ fun Reader(book: Reading) {
                 .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            AnimatedVisibility(
-                hud,
-                enter = fadeIn() + slideInVertically { -it },
-                exit = fadeOut() + slideOutVertically { -it }
-            ) {
+            ReaderOverlay(hud, FocusDockSide.TOP) {
                 Surface(shape = RoundedCornerShape(22.dp), color = C.surfaceContainer.copy(.97f), shadowElevation = 6.dp) {
                     Row(
                         Modifier.fillMaxWidth().padding(9.dp),
@@ -399,15 +426,14 @@ fun Reader(book: Reading) {
             ru && currentPageReady && prefetchState.chapterKey == chapter.key
         }
         val bgPrefetchSuffix = prefetchState.prefetchStage.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
-        AnimatedVisibility(
+        ReaderOverlay(
             visible = !hud && bgPrefetchPage != null,
+            edge = if (focus) FocusDockSide.TOP else FocusDockSide.BOTTOM,
             modifier = if (focus) {
                 Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 12.dp)
             } else {
                 Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 12.dp)
-            },
-            enter = fadeIn(),
-            exit = fadeOut()
+            }
         ) {
             Surface(
                 shape = RoundedCornerShape(14.dp),
@@ -426,11 +452,10 @@ fun Reader(book: Reading) {
         }
 
         // Bottom HUD (M3E Page Slider + Prefetch/Cache summary + Reading Modes)
-        AnimatedVisibility(
+        ReaderOverlay(
             hud && hasPages,
-            Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(12.dp),
-            enter = fadeIn() + slideInVertically { it },
-            exit = fadeOut() + slideOutVertically { it }
+            FocusDockSide.BOTTOM,
+            Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(12.dp)
         ) {
             Surface(shape = RoundedCornerShape(24.dp), color = C.surfaceContainer.copy(.97f), shadowElevation = 6.dp) {
                 Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {

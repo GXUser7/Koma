@@ -39,7 +39,6 @@ import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.palette.graphics.Palette
 import coil3.imageLoader
-import coil3.request.ImageRequest
 import coil3.request.allowHardware
 import coil3.toBitmap
 
@@ -48,10 +47,11 @@ fun Details(m: Manga) {
     val ctx = LocalContext.current
     val base = C
     val dark = isSystemInDarkTheme()
-    val seed by produceState<Color?>(null, m.cover) {
+    val cover = coverModel(m)
+    val seed by produceState<Color?>(null, cover) {
         if (m.cover.isBlank()) return@produceState
         value = withContext(Dispatchers.IO) {
-            val request = ImageRequest.Builder(ctx).data(m.cover).size(180).allowHardware(false).build()
+            val request = cover.newBuilder().size(180).allowHardware(false).build()
             val bmp = ctx.imageLoader.execute(request).image?.toBitmap() ?: return@withContext null
             val palette = Palette.from(bmp).maximumColorCount(18).generate()
             (palette.vibrantSwatch ?: palette.mutedSwatch ?: palette.dominantSwatch)?.let { Color(it.rgb) }
@@ -68,7 +68,7 @@ fun Details(m: Manga) {
     MaterialTheme(colorScheme = scheme) {
         Surface(Modifier.fillMaxSize(), color = C.surface) {
             Box {
-                AsyncImage(m.cover, null, Modifier.fillMaxWidth().height(330.dp).blur(36.dp).alpha(.33f),
+                AsyncImage(cover, null, Modifier.fillMaxWidth().height(330.dp).blur(36.dp).alpha(.33f),
                     contentScale = ContentScale.Crop)
                 Spacer(Modifier.fillMaxWidth().height(330.dp).background(Brush.verticalGradient(listOf(Color.Transparent,C.surface))))
                 ChapterList(m)

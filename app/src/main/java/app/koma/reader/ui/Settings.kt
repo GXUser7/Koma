@@ -105,7 +105,7 @@ fun Settings(close: () -> Unit) {
             Link("Импорт",R.drawable.ic_file_open) { restore.launch(arrayOf("application/json","text/plain")) }
         }
         Section("Источники")
-        Meta("Поиск и подбор тайтлов идут по выбранным источникам в порядке приоритета.")
+        Meta("Обзор и поиск охватывают все каталоги. Выбранные источники идут первыми при подборе перевода.")
         Spacer(Modifier.height(8.dp))
         val sources = model.sources.descriptors.sortedBy { d -> pref.priority.indexOf(d.id).takeIf { it >= 0 } ?: Int.MAX_VALUE }
         sources.forEachIndexed { i,d ->

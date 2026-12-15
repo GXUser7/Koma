@@ -4,21 +4,22 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.koma.reader.core.*
+import app.koma.reader.sources.HomeFeed
+import app.koma.reader.sources.HomePager
+import app.koma.reader.sources.RecommendationEngine
 import app.koma.reader.sources.VerificationRequired
+import app.koma.reader.sources.needsSource
 import app.koma.reader.storage.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
-import kotlinx.serialization.json.Json
 
-data class Catalog(
-    val trending: List<Manga> = emptyList(),
-    val popular: List<Manga> = emptyList(),
-    val latest: List<Manga> = emptyList(),
-    val loading: Boolean = false,
-    val errors: Map<String,String> = emptyMap()
+data class HomeState(
+    val feed: HomeFeed = HomeFeed(),
+    val loading: Boolean = true,
+    val loadingMore: Boolean = false,
+    val refreshing: Boolean = false
 )
-
 data class Challenge(val url: String, val retry: () -> Unit)
 data class Reading(val manga: Manga, val item: ChapterItem, val ru: Boolean)
 
@@ -30,7 +31,11 @@ class KomaModel(val app: KomaApp) : AndroidViewModel(app) {
     val readerError = app.readerController.pageError
     val books = dao.all().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val tasks = dao.tasks().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
-    val catalog = MutableStateFlow(Catalog())
+    private val engine = RecommendationEngine(sources, dao)
+    private var pager: HomePager? = null
+    private val homeState = MutableStateFlow(HomeState())
+    val home = homeState.asStateFlow()
+    var searchStart = SearchFilter()
     val messages = Channel<String>(Channel.BUFFERED)
     val challenge = MutableStateFlow<Challenge?>(null)
     val details = MutableStateFlow<Manga?>(null)
@@ -53,7 +58,11 @@ class KomaModel(val app: KomaApp) : AndroidViewModel(app) {
                 }
             }
         }
-        refresh(false)
+        viewModelScope.launch {
+            settings.map { it.priority to it.mirrors }.distinctUntilChanged().collect {
+                refresh(force = false)
+            }
+        }
     }
 
     fun cachedReaderPages(chapterKey: String): List<Page>? =
@@ -117,13 +126,14 @@ class KomaModel(val app: KomaApp) : AndroidViewModel(app) {
     fun label(id: String) = when (id) {
         "local" -> "С устройства"
         "anilist" -> "AniList"
+        "shikimori" -> "Shikimori"
         "mangadex" -> "MangaDex"
         "remanga" -> "ReManga"
         else -> sources.descriptors.find { it.id == id }?.name ?: id
     }
 
     fun sourceLanguage(id: String): String? = when (id) {
-        "local", "anilist" -> null
+        "local", "anilist", "shikimori" -> null
         "mangadex" -> "multi"
         "remanga" -> "ru"
         else -> sources.descriptors.find { it.id == id }?.language
@@ -131,57 +141,58 @@ class KomaModel(val app: KomaApp) : AndroidViewModel(app) {
 
     fun refresh(force: Boolean = true) {
         feedsJob?.cancel()
+        pager = null
+        val prefs = settings.value
+        val previous = home.value.feed
+        homeState.value = HomeState(previous, refreshing = force && !previous.isEmpty)
         feedsJob = viewModelScope.launch {
-            catalog.update { it.copy(loading = true, errors = emptyMap()) }
-            val primary = settings.value.priority.firstOrNull() ?: "remanga"
-            coroutineScope {
-                for (section in listOf("trending", "popular", "latest-$primary")) launch(Dispatchers.IO) {
-                    fun show(list: List<Manga>) = catalog.update {
-                        when (section) {
-                            "trending" -> it.copy(trending = list)
-                            "popular" -> it.copy(popular = list)
-                            else -> it.copy(latest = list)
-                        }
-                    }
-                    try {
-                        val saved = dao.feed(section)
-                        if (saved != null) {
-                            val cached = runCatching { Json.decodeFromString<List<Manga>>(saved.payload) }.getOrNull()
-                            if (cached != null) {
-                                show(cached)
-                                if (!force && !saved.expired(30 * 60_000L)) return@launch
-                            }
-                        }
-                        val list = when (section) {
-                            "trending" -> sources.trending()
-                            "popular" -> sources.popular()
-                            else -> sources.source(primary).getLatest()
-                        }.distinctBy { it.key }
-                        ensureActive()
-                        require(list.isNotEmpty()) { "Пустая подборка" }
-                        dao.cache(Feed(section, Json.encodeToString(list)))
-                        show(list)
-                    } catch (e: Exception) {
-                        if (e is CancellationException) throw e
-                        if (e is VerificationRequired) challenge.value = Challenge(e.url) { refresh() }
-                        catalog.update { it.copy(errors = it.errors + (section to (e.message ?: "Нет сети"))) }
+            try {
+                val (session, feed) = engine.openHome(prefs.priority, prefs.mirrors, force) { partial ->
+                    if (previous.isEmpty && isActive) {
+                        homeState.value = HomeState(partial)
                     }
                 }
+                pager = session
+                homeState.value = HomeState(feed, loading = false)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                homeState.value = HomeState(previous.copy(hasMore = false), loading = false)
+                failure(e)
             }
-            catalog.update { it.copy(loading = false) }
         }
+    }
+
+    fun loadMore(retry: Boolean = false) {
+        val session = pager ?: return
+        val state = home.value
+        if (state.loading || state.loadingMore || !(state.feed.hasMore || retry && state.feed.canRetry)) return
+        homeState.value = state.copy(loadingMore = true)
+        feedsJob = viewModelScope.launch {
+            try {
+                homeState.value = HomeState(session.next(retry), loading = false)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                homeState.value = state.copy(feed = state.feed.copy(hasMore = false, canRetry = true))
+                failure(e)
+            }
+        }
+    }
+
+    suspend fun resolve(input: Manga): Manga {
+        if (!input.needsSource) return input
+        return books.value.firstOrNull { item ->
+            !item.manga.needsSource && (
+                input.anilistId != null && item.manga.anilistId == input.anilistId ||
+                input.malId != null && item.manga.malId == input.malId
+            )
+        }?.manga ?: withContext(Dispatchers.IO) { sources.resolve(input, settings.value.priority) }
     }
 
     fun open(input: Manga, navigate: () -> Unit) {
         detailJob?.cancel()
         detailJob = action {
             resolving.value = true
-            val m = try {
-                if (input.sourceId == "anilist") {
-                    books.value.firstOrNull { it.manga.anilistId == input.anilistId && input.anilistId != null }?.manga
-                        ?: withContext(Dispatchers.IO) { sources.resolve(input, settings.value.priority) }
-                } else input
-            } finally { resolving.value = false }
+            val m = try { resolve(input) } finally { resolving.value = false }
             details.value = dao.item(m.key)?.manga ?: m
             detailsError.value = null
             navigate()
@@ -225,4 +236,3 @@ class KomaModel(val app: KomaApp) : AndroidViewModel(app) {
 
     fun login(uri: Uri) = action { message("Вход в ${app.trackers.callback(uri)} выполнен") }
 }
-

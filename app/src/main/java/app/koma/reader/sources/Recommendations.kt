@@ -20,14 +20,20 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.io.IOException
 import java.text.Normalizer
 
 data class HomeFeed(
     val hero: List<Manga> = emptyList(),
     val shelves: List<RecommendationShelf> = emptyList(),
+    val recommendations: List<Manga> = emptyList(),
+    val hasMore: Boolean = false,
+    val canRetry: Boolean = false,
     val errors: Map<String, String> = emptyMap(),
     val verificationUrl: String? = null
-)
+) {
+    val isEmpty get() = hero.isEmpty() && shelves.isEmpty() && recommendations.isEmpty()
+}
 
 data class TasteProfile(
     val topGenres: List<String>,
@@ -35,14 +41,13 @@ data class TasteProfile(
     val seedManga: Manga?,
     val ownedKeys: Set<String>,
     val ownedAnilistIds: Set<Int>,
-    val ownedTitles: Set<String>
+    val ownedTitles: Set<String>,
+    val ownedMalIds: Set<Int> = emptySet()
 )
 
 /**
- * Local-first personalized recommendation & cover-first Home feed builder.
- * Uses Room reading history + library genres for taste modeling, AniList GraphQL
- * as primary discovery source with automatic MangaDex / ReManga fallback, and
- * Room `feeds` table caching (30m TTL for hero/latest, 6h TTL for personalized/gems).
+ * History stays in Room. Curated sections and the mixed catalogue share a single
+ * taste snapshot. Only the first catalogue pages are cached on disk.
  */
 class RecommendationEngine(
     private val sources: Sources,
@@ -53,12 +58,14 @@ class RecommendationEngine(
     fun buildTasteProfile(items: List<LibraryItem>): TasteProfile {
         val ownedKeys = linkedSetOf<String>()
         val ownedAnilist = linkedSetOf<Int>()
+        val ownedMal = linkedSetOf<Int>()
         val ownedTitles = linkedSetOf<String>()
 
         for (item in items) {
             if (item.inLibrary || item.lastRead > 0L) {
                 ownedKeys += item.key
                 item.manga.anilistId?.let { ownedAnilist += it }
+                item.manga.malId?.let { ownedMal += it }
                 val norm = normalizeTitle(item.manga.title)
                 if (norm.isNotEmpty()) ownedTitles += norm
                 item.manga.aliases.forEach { alias ->
@@ -118,38 +125,76 @@ class RecommendationEngine(
             seedManga = seedManga,
             ownedKeys = ownedKeys,
             ownedAnilistIds = ownedAnilist,
+            ownedMalIds = ownedMal,
             ownedTitles = ownedTitles
         )
     }
 
     fun filterOwned(items: List<Manga>, profile: TasteProfile): List<Manga> =
-        items.filterNot { manga ->
-            manga.key in profile.ownedKeys ||
-                (manga.anilistId != null && manga.anilistId in profile.ownedAnilistIds) ||
-                normalizeTitle(manga.title).let { it.isNotEmpty() && it in profile.ownedTitles }
-        }.distinctBy { it.anilistId?.let { id -> "al-$id" } ?: normalizeTitle(it.title).ifEmpty { it.key } }
+        items.filter(TitleIndex(profile)::add)
+
+    internal suspend fun openHome(
+        priority: List<String>,
+        mirrors: Map<String, String>,
+        forceRefresh: Boolean,
+        onPartial: (HomeFeed) -> Unit
+    ): Pair<HomePager, HomeFeed> = withContext(Dispatchers.IO) {
+        val taste = buildTasteProfile(dao.all().first())
+        val available = sources.descriptors.map { it.id }
+        val ids = priority.filter { it in available } + available + listOf("anilist", "shikimori")
+        val pager = HomePager(ids, taste) { id, page ->
+            catalogPage(id, page, mirrors[id].orEmpty(), forceRefresh)
+        }
+        val first = pager.start(
+            loadShelves = { publish -> loadHome(priority, forceRefresh, taste, mirrors, publish) },
+            onPartial = onPartial
+        )
+        pager to first
+    }
+
+    private suspend fun catalogPage(id: String, page: Int, mirror: String, force: Boolean): List<Manga> {
+        val key = "rec:catalog:$id:$mirror"
+        val saved = if (page == 0) dao.feed(key) else null
+        val cached = saved?.let { runCatching { json.decodeFromString<List<Manga>>(it.payload) }.getOrNull() }
+        if (!force && !cached.isNullOrEmpty() && !saved.expired(SHORT_TTL_MS)) return cached
+        val fresh = try {
+            withTimeoutOrNull(8_000L) { sources.recommendations(id, page) }
+                ?: throw IOException("Источник не ответил вовремя")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return cached?.takeIf { it.isNotEmpty() } ?: throw e
+        }
+        if (page == 0 && fresh.isNotEmpty()) {
+            val payload = json.encodeToString(fresh)
+            // A few parsers return their entire catalogue in one call. Keep Room rows small.
+            if (payload.length < 400_000) dao.cache(Feed(key, payload))
+        }
+        return fresh
+    }
 
     suspend fun loadHome(
         priority: List<String>,
         forceRefresh: Boolean = false,
+        profile: TasteProfile? = null,
+        mirrors: Map<String, String> = emptyMap(),
         onPartial: ((HomeFeed) -> Unit)? = null
     ): HomeFeed = withContext(Dispatchers.IO) {
-        val libraryItems = runCatching { dao.all().first() }.getOrDefault(emptyList())
-        val taste = buildTasteProfile(libraryItems)
-        val primary = priority.firstOrNull { it.isNotBlank() && it != "local" } ?: "remanga"
+        val taste = profile ?: buildTasteProfile(dao.all().first())
+        val latestSources = priority.distinct().filter { it.isNotBlank() && it != "local" }
+            .take(2).ifEmpty { listOf("remanga") }
 
         val top2 = taste.topGenres.take(2)
         val forYouKey = if (top2.isNotEmpty()) "rec:for-you:${top2.joinToString(",")}" else "rec:for-you:cold"
         val similarSeed = taste.seedManga
         val similarKey = similarSeed?.let { "rec:similar:${it.key}" }
-        val latestKey = "rec:latest:$primary"
 
         val stateLock = Mutex()
         var heroList: List<Manga> = emptyList()
         var forYouList: List<Manga> = emptyList()
         var similarList: List<Manga> = emptyList()
         var gemsList: List<Manga> = emptyList()
-        var latestList: List<Manga> = emptyList()
+        val latest = mutableMapOf<String, List<Manga>>()
         val errors = linkedMapOf<String, String>()
         var verificationUrl: String? = null
 
@@ -172,8 +217,7 @@ class RecommendationEngine(
                         add(
                             RecommendationShelf(
                                 id = "for-you",
-                                title = "Выбор редакции · 8.5+",
-                                subtitle = "Классика с высоким рейтингом",
+                                title = if (cleanForYou.all { (it.rating ?: 0.0) >= 8.5 }) "Выбор редакции · 8.5+" else "Сейчас читают",
                                 items = cleanForYou,
                                 seeAllFilter = SearchFilter(sort = CatalogSort.RATING)
                             )
@@ -207,15 +251,21 @@ class RecommendationEngine(
                         )
                     )
                 }
-                val cleanLatest = latestList.distinctBy(::dedupId).take(18)
+                val buckets = latestSources.mapNotNull { latest[it] }
+                val cleanLatest = buildList {
+                    for (i in 0 until (buckets.maxOfOrNull { it.size } ?: 0)) {
+                        for (bucket in buckets) bucket.getOrNull(i)?.let(::add)
+                    }
+                }.distinctBy(::dedupId).take(18)
                 if (cleanLatest.isNotEmpty()) {
+                    val ids = cleanLatest.map { it.sourceId }.distinct()
                     add(
                         RecommendationShelf(
                             id = "latest",
                             title = "Свежие релизы",
-                            subtitle = sourceLabel(primary),
+                            subtitle = ids.joinToString(" · ", transform = ::sourceLabel),
                             items = cleanLatest,
-                            seeAllFilter = SearchFilter(sort = CatalogSort.UPDATED, sourceId = primary)
+                            seeAllFilter = SearchFilter(sort = CatalogSort.UPDATED, sourceId = ids.singleOrNull())
                         )
                     )
                 }
@@ -229,8 +279,7 @@ class RecommendationEngine(
         }
 
         suspend fun emit() {
-            val snap = stateLock.withLock { assemble() }
-            onPartial?.invoke(snap)
+            stateLock.withLock { onPartial?.invoke(assemble()) }
         }
 
         suspend fun loadSlot(
@@ -250,7 +299,8 @@ class RecommendationEngine(
                         if (!forceRefresh && !cachedFeed.expired(ttlMs)) return
                     }
                 }
-                val fresh = fetch().distinctBy(::dedupId)
+                val fresh = withTimeoutOrNull(8_000L) { fetch() }?.distinctBy(::dedupId)
+                    ?: throw IOException("Источник не ответил вовремя")
                 if (fresh.isNotEmpty()) {
                     runCatching { dao.cache(Feed(cacheKey, json.encodeToString(fresh))) }
                     stateLock.withLock {
@@ -310,20 +360,22 @@ class RecommendationEngine(
                     assign = { gemsList = it }
                 ) { fetchHiddenGems(priority) }
             }
-            val latestJob = async {
-                loadSlot(
-                    slot = "latest",
-                    cacheKey = latestKey,
-                    ttlMs = SHORT_TTL_MS,
-                    assign = { latestList = it }
-                ) { sources.source(primary).getLatest() }
+            val latestJobs = latestSources.map { id ->
+                async {
+                    loadSlot(
+                        slot = "latest:$id",
+                        cacheKey = "rec:latest:$id:${mirrors[id].orEmpty()}",
+                        ttlMs = SHORT_TTL_MS,
+                        assign = { latest[id] = it }
+                    ) { sources.source(id).getLatest() }
+                }
             }
 
             heroJob.await()
             forYouJob.await()
             similarJob?.await()
             gemsJob.await()
-            latestJob.await()
+            latestJobs.forEach { it.await() }
         }
 
         stateLock.withLock { assemble() }

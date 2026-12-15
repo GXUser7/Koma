@@ -266,7 +266,17 @@ internal class KotatsuSource(val parser: MangaParser, private val metadata: ReMa
             types = mappedTypes
         )
 
-        val pageSize = (parser as? PagedMangaParser)?.pageSize?.coerceAtLeast(1) ?: 20
+        // Offset-based parsers don't expose a page size. Match their actual list windows
+        // before filtering out adult entries, or page 2 can repeat or skip titles.
+        val pageSize = when (parser.source.name) {
+            "READMANGA_RU" -> if (ktFilter.isEmpty()) 50 else 20
+            "NAVER_WEBTOON" -> when {
+                remoteQuery != null -> 10
+                includedTags.isEmpty() && mappedStates == setOf(MangaState.FINISHED) -> 45
+                else -> 25
+            }
+            else -> (parser as? PagedMangaParser)?.pageSize?.coerceAtLeast(1) ?: 20
+        }
         val offset = page.coerceAtLeast(0) * pageSize
 
         var results = parser.getList(offset, selectedOrder, ktFilter)

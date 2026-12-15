@@ -3,6 +3,10 @@
         <item name="android:windowNoTitle">true</item>
         <item name="android:windowActionBar">false</item>
         <item name="android:windowBackground">?android:colorBackground</item>
+        <item name="android:dialogTheme">@style/KomaDialogTheme</item>
+    </style>
+    <style name="KomaDialogTheme" parent="android:style/Theme.Material.Dialog">
+        <item name="android:windowAnimationStyle">@style/KomaDialogMotion</item>
     </style>
 </resources>
 

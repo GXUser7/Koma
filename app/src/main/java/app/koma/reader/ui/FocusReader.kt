@@ -11,10 +11,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.LocalIndication
@@ -631,7 +628,7 @@ fun FocusPageView(
 
         // Floating M3E Russian dialogue card that smoothly dodges opposite the active bubble
         if (activeBubble != null) {
-            // Keep card dock stable during overview fade-out so it never jumps/widens mid-exit
+            // Keep the dock stable while the card slides away.
             val dockSide = FocusCameraMath.resolveDockSide(activeBubble, layoutMode)
             val isSideDock = dockSide == FocusDockSide.LEFT || dockSide == FocusDockSide.RIGHT
 
@@ -673,13 +670,10 @@ fun FocusPageView(
                     .navigationBarsPadding()
                     .padding(horizontal = 8.dp, vertical = 10.dp)
             ) {
-                AnimatedVisibility(
+                ReaderOverlay(
                     visible = !overview,
-                    modifier = Modifier.align(BiasAlignment(animBiasX, animBiasY)),
-                    enter = fadeIn(spring(stiffness = Spring.StiffnessMedium)) +
-                        scaleIn(spring(stiffness = Spring.StiffnessMediumLow), initialScale = 0.94f),
-                    exit = fadeOut(spring(stiffness = Spring.StiffnessMedium)) +
-                        scaleOut(spring(stiffness = Spring.StiffnessMedium), targetScale = 0.94f)
+                    edge = dockSide,
+                    modifier = Modifier.align(BiasAlignment(animBiasX, animBiasY))
                 ) {
                     FocusDialogueCard(
                         bubble = activeBubble,
@@ -706,11 +700,10 @@ fun FocusPageView(
                 }
 
                 // Clean single return action when user explicitly toggled Full-Page overview
-                AnimatedVisibility(
+                ReaderOverlay(
                     visible = overview,
-                    modifier = Modifier.align(Alignment.BottomEnd),
-                    enter = fadeIn() + slideInVertically { it / 2 },
-                    exit = fadeOut() + slideOutVertically { it / 2 }
+                    edge = FocusDockSide.BOTTOM,
+                    modifier = Modifier.align(Alignment.BottomEnd)
                 ) {
                     Surface(
                         shape = RoundedCornerShape(16.dp),

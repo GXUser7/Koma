@@ -171,7 +171,7 @@ fun Empty(text: String) {
 fun Cover(m: Manga, modifier: Modifier) {
     Box(modifier.background(C.surfaceContainerHigh), contentAlignment = Alignment.Center) {
         Symbol(R.drawable.ic_menu_book, color = C.onSurfaceVariant)
-        AsyncImage(model = m.cover, contentDescription = null, contentScale = ContentScale.Crop,
+        AsyncImage(model = coverModel(m), contentDescription = null, contentScale = ContentScale.Crop,
             modifier = Modifier.matchParentSize())
     }
 }
