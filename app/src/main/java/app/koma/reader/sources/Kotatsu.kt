@@ -13,6 +13,7 @@ import app.koma.reader.core.Page
 import app.koma.reader.core.PublishStatus
 import app.koma.reader.core.SearchFilter
 import app.koma.reader.core.SourceDescriptor
+import app.koma.reader.core.bayesianRating
 import app.koma.reader.core.canonicalGenreOrNull
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -59,11 +60,11 @@ import java.util.concurrent.TimeUnit
 
 // Only image-based providers that work through HTTP, without background WebView scripting.
 private val providers = listOf(
-    "REMANGA", "READMANGA_RU", "DESUME", "MANGABUFF", "WEEBDEX_RU",
-    "WEBTOONS_EN", "GUYACUBARI", "DANKE", "WEEBDEX_EN",
-    "NICOVIDEO_SEIGA", "RAWKUMA", "WEEBDEX_JA",
-    "NAVER_WEBTOON", "WEEBDEX_KO",
-    "WEBTOONS_ZH", "KOMIIC", "BAOZIMH", "MANHUAGUI", "WEEBDEX_ZH"
+    "REMANGA", "READMANGA_RU", "DESUME", "MANGABUFF",
+    "WEEBCENTRAL", "MANGAPILL", "WEBTOONS_EN", "GUYACUBARI", "DANKE",
+    "NICOVIDEO_SEIGA", "RAWKUMA",
+    "NAVER_WEBTOON",
+    "WEBTOONS_ZH", "KOMIIC", "BAOZIMH", "MANHUAGUI"
 )
 
 internal class Kotatsu(override val httpClient: OkHttpClient) : MangaLoaderContext() {
@@ -186,8 +187,20 @@ internal class KotatsuSource(val parser: MangaParser, private val metadata: ReMa
 
     private fun pickSortOrder(sort: CatalogSort, hasQuery: Boolean): SortOrder {
         val supported = parser.availableSortOrders
+        // Kotatsu's RemangaParser maps SortOrder.POPULARITY -> ordering=-rating (raw average score with
+        // no minimum vote count, flooding page 1 with 1-vote 10.0 junk), whereas SortOrder.RATING maps
+        // to ordering=-votes (true popular/high-vote titles like Solo Leveling & Omniscient Reader).
+        if (parser.source.name == "REMANGA") {
+            val remangaPreferred = when (sort) {
+                CatalogSort.POPULAR, CatalogSort.RATING, CatalogSort.RELEVANCE ->
+                    listOf(SortOrder.RATING, SortOrder.UPDATED)
+                CatalogSort.NEWEST -> listOf(SortOrder.NEWEST, SortOrder.UPDATED, SortOrder.RATING)
+                CatalogSort.UPDATED -> listOf(SortOrder.UPDATED, SortOrder.NEWEST, SortOrder.RATING)
+            }
+            return remangaPreferred.firstOrNull { it in supported } ?: supported.first()
+        }
         val preferred = when (sort) {
-            CatalogSort.POPULAR -> listOf(SortOrder.POPULARITY, SortOrder.RATING, SortOrder.UPDATED)
+            CatalogSort.POPULAR -> listOf(SortOrder.POPULARITY, SortOrder.UPDATED, SortOrder.RATING)
             CatalogSort.RATING -> listOf(SortOrder.RATING, SortOrder.POPULARITY, SortOrder.UPDATED)
             CatalogSort.NEWEST -> listOf(SortOrder.NEWEST, SortOrder.ADDED, SortOrder.UPDATED, SortOrder.POPULARITY)
             CatalogSort.UPDATED -> listOf(SortOrder.UPDATED, SortOrder.NEWEST, SortOrder.POPULARITY)
@@ -200,8 +213,13 @@ internal class KotatsuSource(val parser: MangaParser, private val metadata: ReMa
         return preferred.firstOrNull { it in supported } ?: supported.first()
     }
 
-    override suspend fun getTrending() = list(SortOrder.POPULARITY)
-    suspend fun ranking(trending: Boolean) = list(if (trending) SortOrder.RATING else SortOrder.POPULARITY)
+    override suspend fun getTrending() = list(
+        if (parser.source.name == "REMANGA") SortOrder.RATING else SortOrder.POPULARITY
+    )
+    suspend fun ranking(trending: Boolean) = list(
+        if (parser.source.name == "REMANGA") SortOrder.RATING
+        else if (trending) SortOrder.RATING else SortOrder.POPULARITY
+    )
     override suspend fun getLatest() = list(SortOrder.UPDATED)
     override suspend fun search(query: String) = list(SortOrder.RELEVANCE, query.trim())
 
@@ -284,6 +302,14 @@ internal class KotatsuSource(val parser: MangaParser, private val metadata: ReMa
             .filter { localQuery == null || it.title.contains(localQuery, true) || it.altTitles.any { alt -> alt.contains(localQuery, true) } }
             .map { it.toManga() }
             .distinctBy { it.key }
+
+        // Guard against raw 1-vote 10/10 titles flooding RATING pages on Kotatsu catalogues.
+        if (remoteQuery == null && effectiveSort == CatalogSort.RATING && results.isNotEmpty()) {
+            results = results.sortedWith(
+                compareByDescending<Manga> { it.rating != null && (it.ratingVotes == null || it.ratingVotes >= 15) }
+                    .thenByDescending { it.rating?.let { r -> bayesianRating(r, it.ratingVotes) } ?: -1.0 }
+            )
+        }
 
         if (clientFilterAfterQuery) {
             results = applyClientFacets(results, filter)
@@ -374,7 +400,8 @@ internal class KotatsuSource(val parser: MangaParser, private val metadata: ReMa
         return detail.copy(
             id = manga.id, anilistId = manga.anilistId, malId = manga.malId, year = detail.year ?: manga.year,
             cover = detail.cover.ifBlank { manga.cover }, description = detail.description.ifBlank { manga.description },
-            author = detail.author.ifBlank { manga.author }, rating = detail.rating ?: manga.rating
+            author = detail.author.ifBlank { manga.author }, rating = detail.rating ?: manga.rating,
+            aliases = (manga.aliases + detail.aliases).distinct()
         )
     }
 
@@ -427,7 +454,9 @@ internal class KotatsuSource(val parser: MangaParser, private val metadata: ReMa
             null -> ""
         },
         url = publicUrl, extra = url, aliases = altTitles.toList(),
-        rating = rating.takeIf { hasRating }?.times(10f)?.toDouble()
+        rating = rating.takeIf { hasRating }?.times(10f)?.toDouble(),
+        languages = listOf(language.lowercase().substringBefore('-'))
+            .filter { it.isNotBlank() && it != "multi" }
     ).let { metadata?.enrich(it) ?: it }
 }
 

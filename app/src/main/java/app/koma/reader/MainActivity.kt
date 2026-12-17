@@ -4,14 +4,19 @@ package app.koma.reader
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedContentTransitionScope
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -23,7 +28,9 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.navigation.NavBackStackEntry
 import androidx.navigation.compose.*
+import app.koma.reader.core.SearchFilter
 import app.koma.reader.ui.*
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val model by viewModels<KomaModel> {
@@ -60,19 +67,12 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private val tabs = listOf("discover", "library", "updates", "offline")
-private fun tabIndex(route: String?) = if (route == "search") 0 else tabs.indexOf(route)
+private const val ROUTE_TABS = "tabs"
 private val screenMotion = tween<IntOffset>(240)
 
 private fun AnimatedContentTransitionScope<NavBackStackEntry>.slideOffset(
     entering: Boolean, pop: Boolean
 ): (Int) -> Int {
-    val from = tabIndex(initialState.destination.route)
-    val to = tabIndex(targetState.destination.route)
-    if (from >= 0 && to >= 0 && from != to) {
-        val direction = if (entering) to.compareTo(from) else from.compareTo(to)
-        return { width -> direction * width }
-    }
     // The foreground screen covers the previous one, which moves a quarter of the way.
     return if (entering != pop) { width -> width } else { width -> -width / 4 }
 }
@@ -80,17 +80,70 @@ private fun AnimatedContentTransitionScope<NavBackStackEntry>.slideOffset(
 @Composable
 private fun Koma(model: KomaModel) {
     val nav = rememberNavController()
+    val scope = rememberCoroutineScope()
+    val tabPager = rememberPagerState(initialPage = 0, pageCount = { 4 })
     val entry by nav.currentBackStackEntryAsState()
-    val current = tabIndex(entry?.destination?.route)
+    val currentRoute = entry?.destination?.route
+    val showDock = currentRoute == ROUTE_TABS || currentRoute == "search"
+    val activeTab = if (currentRoute == "search") 0 else tabPager.targetPage
+    val snackbarBottom by animateDpAsState(if (showDock) 82.dp else 12.dp, label = "snackbarBottom")
     val books by model.books.collectAsStateWithLifecycle()
     val busy by model.resolving.collectAsStateWithLifecycle()
     val challenge by model.challenge.collectAsStateWithLifecycle()
     val messages = remember { SnackbarHostState() }
     var settings by remember { mutableStateOf(false) }
+    var offlineImportTrigger by remember { mutableIntStateOf(0) }
     val ops = remember {
         Actions(open = { manga -> model.open(manga) { nav.navigate("details") { launchSingleTop = true } } },
             read = { book -> model.reading.value = book; nav.navigate("reader") { launchSingleTop = true } },
             back = { nav.popBackStack() }, settings = { settings = true })
+    }
+    val openSearchScreen: (SearchFilter) -> Unit = { filter ->
+        model.searchStart = filter
+        nav.navigate("search") { launchSingleTop = true }
+    }
+    val lastReadingBook = remember(books) {
+        books.firstOrNull { it.inLibrary && it.chapterKey.isNotBlank() }
+    }
+    val dockFab = remember(currentRoute, activeTab, lastReadingBook) {
+        when {
+            currentRoute == "search" -> null
+            activeTab == 0 -> DockFabAction(R.drawable.ic_search, "Поиск") {
+                openSearchScreen(SearchFilter())
+            }
+            activeTab == 1 -> if (lastReadingBook != null) {
+                DockFabAction(R.drawable.ic_play_arrow, "Продолжить чтение") {
+                    model.action {
+                        val ch = model.dao.chapter(lastReadingBook.chapterKey)
+                        if (ch != null) {
+                            ops.read(
+                                Reading(
+                                    lastReadingBook.manga,
+                                    ch.copy(page = lastReadingBook.page),
+                                    effectiveAutoRu(lastReadingBook.autoRu, ch.chapter.language)
+                                )
+                            )
+                        } else {
+                            ops.open(lastReadingBook.manga)
+                        }
+                    }
+                }
+            } else {
+                DockFabAction(R.drawable.ic_search, "Найти мангу") {
+                    openSearchScreen(SearchFilter())
+                }
+            }
+            activeTab == 2 -> DockFabAction(R.drawable.ic_refresh, "Проверить обновления") {
+                model.storage.checkNow()
+            }
+            activeTab == 3 -> DockFabAction(R.drawable.ic_file_open, "Импорт CBZ / PDF") {
+                offlineImportTrigger++
+            }
+            else -> null
+        }
+    }
+    BackHandler(enabled = currentRoute == ROUTE_TABS && tabPager.currentPage != 0) {
+        scope.launch { tabPager.animateScrollToPage(0) }
     }
     LaunchedEffect(model) { for (message in model.messages) messages.showSnackbar(message) }
     CompositionLocalProvider(Model provides model, actions provides ops) {
@@ -98,16 +151,24 @@ private fun Koma(model: KomaModel) {
             Box {
                 NavHost(
                     navController = nav,
-                    startDestination = tabs.first(),
+                    startDestination = ROUTE_TABS,
                     enterTransition = { slideInHorizontally(screenMotion, slideOffset(entering = true, pop = false)) },
                     exitTransition = { slideOutHorizontally(screenMotion, slideOffset(entering = false, pop = false)) },
                     popEnterTransition = { slideInHorizontally(screenMotion, slideOffset(entering = true, pop = true)) },
                     popExitTransition = { slideOutHorizontally(screenMotion, slideOffset(entering = false, pop = true)) }
                 ) {
-                    composable(tabs[0]) {
-                        Discover { filter ->
-                            model.searchStart = filter
-                            nav.navigate("search") { launchSingleTop = true }
+                    composable(ROUTE_TABS) {
+                        HorizontalPager(
+                            state = tabPager,
+                            modifier = Modifier.fillMaxSize().background(C.surface),
+                            beyondViewportPageCount = 1
+                        ) { page ->
+                            when (page) {
+                                0 -> Box(Modifier.fillMaxSize().background(C.surface)) { Discover(openSearchScreen) }
+                                1 -> Box(Modifier.fillMaxSize().background(C.surface)) { Library() }
+                                2 -> Box(Modifier.fillMaxSize().background(C.surface)) { Updates() }
+                                else -> Box(Modifier.fillMaxSize().background(C.surface)) { Offline(offlineImportTrigger) }
+                            }
                         }
                     }
                     composable("search") {
@@ -115,9 +176,6 @@ private fun Koma(model: KomaModel) {
                             DiscoverSearchScreen(model.searchStart) { nav.popBackStack() }
                         }
                     }
-                    composable(tabs[1]) { Library() }
-                    composable(tabs[2]) { Updates() }
-                    composable(tabs[3]) { Offline() }
                     composable("details") {
                         val m by model.details.collectAsStateWithLifecycle()
                         if (m == null) LaunchedEffect(Unit) { nav.popBackStack() }
@@ -129,23 +187,24 @@ private fun Koma(model: KomaModel) {
                         else key(reading!!.item.key) { Reader(reading!!) }
                     }
                 }
-                if (current >= 0) Box(Modifier.align(Alignment.BottomCenter).navigationBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 8.dp)) {
-                    Dock(current, books.sumOf { it.unread }) { i ->
-                        // Leave the active Discover destination (home or search) on the stack.
-                        if (current != i) {
-                            if (i == 0) nav.popBackStack(tabs[current], inclusive = true, saveState = true)
-                            else nav.navigate(tabs[i]) {
-                                if (current != 0) popUpTo(tabs[current]) { inclusive = true; saveState = true }
-                                launchSingleTop = true
-                                restoreState = true
-                            }
+                ReaderOverlay(
+                    visible = showDock,
+                    edge = FocusDockSide.BOTTOM,
+                    modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding()
+                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                ) {
+                    Dock(activeTab, books.sumOf { it.unread }, fab = dockFab) { i ->
+                        if (currentRoute == "search") {
+                            nav.popBackStack()
+                            if (i != 0) scope.launch { tabPager.scrollToPage(i) }
+                        } else if (tabPager.currentPage != i) {
+                            scope.launch { tabPager.animateScrollToPage(i) }
                         }
                     }
                 }
                 if (busy) LoadingIndicator(Modifier.align(Alignment.Center))
                 SnackbarHost(messages, Modifier.align(Alignment.BottomCenter).imePadding().navigationBarsPadding()
-                    .padding(bottom = if (current >= 0) 82.dp else 12.dp))
+                    .padding(bottom = snackbarBottom))
             }
         }
         if (settings) Settings { settings = false }

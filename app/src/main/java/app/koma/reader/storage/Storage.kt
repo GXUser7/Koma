@@ -48,6 +48,10 @@ internal data class ChapterProgress(
     val indeterminate: Boolean = false
 )
 
+internal fun Manga.ownsChapter(chapter: Chapter): Boolean =
+    (chapter.sourceId == sourceId && chapter.mangaId == id) ||
+        altSources.any { it.sourceId == chapter.sourceId && it.id == chapter.mangaId }
+
 internal fun ocrProgressWeight(hasOcr: Boolean, language: String, profile: String): Float {
     if (!hasOcr) return 0f
     val isFast = profile == "fast"
@@ -156,16 +160,16 @@ class Storage(context: Context) {
             val releases = ReleaseIndex(stored.values.map { it.chapter })
             val added = mutableListOf<Chapter>()
             val entries = chapters.distinctBy { it.key }.mapNotNull { chapter ->
-                require(chapter.sourceId == manga.sourceId && chapter.mangaId == manga.id)
+                require(manga.ownsChapter(chapter))
                 val old = stored[chapter.key]
                 when {
-                    old?.chapter == chapter -> null
-                    old != null -> old.copy(chapter = chapter, number = chapter.number)
+                    old?.chapter == chapter && old.mangaKey == manga.key -> null
+                    old != null -> old.copy(chapter = chapter, mangaKey = manga.key, number = chapter.number)
                     current.initialized && watching && releases.isNew(chapter) -> {
                         added.add(chapter)
-                        ChapterItem(chapter, fresh = true, added = now)
+                        ChapterItem(chapter, mangaKey = manga.key, fresh = true, added = now)
                     }
-                    else -> ChapterItem(chapter)
+                    else -> ChapterItem(chapter, mangaKey = manga.key)
                 }
             }
             dao.putItem(current.copy(manga = manga, initialized = current.initialized || chapters.isNotEmpty(), error = null))
@@ -230,7 +234,7 @@ class Storage(context: Context) {
     }
 
     private suspend fun translationContext(chapter: Chapter, page: Int, language: String): TranslationContext {
-        val mangaKey = "${chapter.sourceId}:${chapter.mangaId}"
+        val mangaKey = dao.chapter(chapter.key)?.mangaKey ?: "${chapter.sourceId}:${chapter.mangaId}"
         val manga = dao.item(mangaKey)?.manga
         val glossary = dao.glossary(mangaKey).map { GlossaryTerm(it.source, it.target, it.note) }
         val prevLines = if (page > 0) {

@@ -105,7 +105,7 @@ fun Settings(close: () -> Unit) {
             Link("Импорт",R.drawable.ic_file_open) { restore.launch(arrayOf("application/json","text/plain")) }
         }
         Section("Источники")
-        Meta("Обзор и поиск охватывают все каталоги. Выбранные источники идут первыми при подборе перевода.")
+        Meta("Поиск и рекомендации на главной идут по включённым источникам в порядке приоритета.")
         Spacer(Modifier.height(8.dp))
         val sources = model.sources.descriptors.sortedBy { d -> pref.priority.indexOf(d.id).takeIf { it >= 0 } ?: Int.MAX_VALUE }
         sources.forEachIndexed { i,d ->
@@ -126,11 +126,11 @@ fun Settings(close: () -> Unit) {
         var web by remember { mutableStateOf<String?>(null) }
         val enabled = d.id in pref.priority
         Panel(d.name,{ selected = null }) {
-            Toggle("Искать здесь",enabled) { on ->
+            Toggle("Включить источник",enabled) { on ->
                 if (!on && pref.priority.size == 1) error = "Оставь хотя бы один источник"
                 else model.configure { it.copy(priority = if (on) it.priority + d.id else it.priority - d.id) }
             }
-            Link("Искать в первую очередь") {
+            Link("Поставить первым") {
                 model.configure { it.copy(priority = listOf(d.id) + (it.priority - d.id)) }
             }
             OutlinedTextField(host,{ host = it },Modifier.fillMaxWidth(),label = { Text("Домен или зеркало") },
@@ -147,7 +147,6 @@ fun Settings(close: () -> Unit) {
                 model.action {
                     try {
                         model.app.change { it.copy(mirrors = it.mirrors + (d.id to host)) }
-                        model.refresh()
                         selected = null
                     } catch (e: Exception) { error = e.message }
                 }

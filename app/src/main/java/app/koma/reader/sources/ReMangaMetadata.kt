@@ -8,7 +8,13 @@ import java.util.LinkedHashMap
 
 /** Extra public fields omitted by Kotatsu's Manga model. Reuse the catalog response, never fetch it twice. */
 internal class ReMangaMetadata {
-    private data class Info(val year: Int?, val aliases: List<String>, val author: String)
+    private data class Info(
+        val year: Int?,
+        val aliases: List<String>,
+        val author: String,
+        val votes: Int?,
+        val secondaryName: String?
+    )
     private val data = object : LinkedHashMap<String, Info>(128, .75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Info>?) = size > 128
     }
@@ -24,11 +30,15 @@ internal class ReMangaMetadata {
             val entries = if (catalog) json.optJSONArray("results").objects() else listOf(json)
             for (entry in entries) {
                 val slug = entry.string("dir") ?: continue
+                val votes = entry.optInt("total_votes", -1).takeIf { it >= 0 }
+                    ?: entry.optInt("count_rating", -1).takeIf { it >= 0 }
                 val info = Info(
                     year = entry.optInt("issue_year").takeIf { it > 0 },
                     aliases = entry.string("another_name")?.split(" / ").orEmpty(),
                     author = entry.optJSONArray("creators").objects().filter { it.optInt("type") == 4 }
-                        .mapNotNull { it.string("name") }.joinToString()
+                        .mapNotNull { it.string("name") }.joinToString(),
+                    votes = votes,
+                    secondaryName = entry.string("secondary_name")
                 )
                 synchronized(data) { data["/manga/$slug"] = info }
             }
@@ -41,8 +51,11 @@ internal class ReMangaMetadata {
         val info = synchronized(data) { data[manga.extra] } ?: return manga
         return manga.copy(
             year = info.year ?: manga.year,
-            aliases = (manga.aliases + info.aliases).distinct() - manga.title,
-            author = info.author.ifEmpty { manga.author }
+            aliases = (manga.aliases + listOfNotNull(info.secondaryName) + info.aliases)
+                .map(String::trim).filter(String::isNotBlank).distinct() - manga.title,
+            author = info.author.ifEmpty { manga.author },
+            ratingVotes = info.votes ?: manga.ratingVotes,
+            languages = manga.languages.ifEmpty { listOf("ru") }
         )
     }
 }

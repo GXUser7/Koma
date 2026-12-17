@@ -8,6 +8,7 @@ import app.koma.reader.sources.HomeFeed
 import app.koma.reader.sources.HomePager
 import app.koma.reader.sources.RecommendationEngine
 import app.koma.reader.sources.VerificationRequired
+import app.koma.reader.sources.mergeMangaPair
 import app.koma.reader.sources.needsSource
 import app.koma.reader.storage.*
 import kotlinx.coroutines.*
@@ -33,6 +34,7 @@ class KomaModel(val app: KomaApp) : AndroidViewModel(app) {
     val tasks = dao.tasks().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     private val engine = RecommendationEngine(sources, dao)
     private var pager: HomePager? = null
+    private var homeGeneration = 0L
     private val homeState = MutableStateFlow(HomeState())
     val home = homeState.asStateFlow()
     var searchStart = SearchFilter()
@@ -42,6 +44,7 @@ class KomaModel(val app: KomaApp) : AndroidViewModel(app) {
     val reading = MutableStateFlow<Reading?>(null)
     val detailsBusy = MutableStateFlow(false)
     val detailsError = MutableStateFlow<String?>(null)
+    val detailsVerifyUrl = MutableStateFlow<String?>(null)
     val resolving = MutableStateFlow(false)
     private var detailJob: Job? = null
     private var feedsJob: Job? = null
@@ -58,10 +61,15 @@ class KomaModel(val app: KomaApp) : AndroidViewModel(app) {
                 }
             }
         }
+        refresh(force = false)
         viewModelScope.launch {
-            settings.map { it.priority to it.mirrors }.distinctUntilChanged().collect {
-                refresh(force = false)
-            }
+            settings.map { it.priority to it.mirrors }
+                .distinctUntilChanged()
+                .drop(1)
+                .collectLatest {
+                    delay(350)
+                    refresh(force = false)
+                }
         }
     }
 
@@ -142,38 +150,61 @@ class KomaModel(val app: KomaApp) : AndroidViewModel(app) {
     fun refresh(force: Boolean = true) {
         feedsJob?.cancel()
         pager = null
+        val gen = ++homeGeneration
         val prefs = settings.value
         val previous = home.value.feed
-        homeState.value = HomeState(previous, refreshing = force && !previous.isEmpty)
+        homeState.value = HomeState(previous, loading = true, refreshing = !previous.isEmpty)
         feedsJob = viewModelScope.launch {
+            val refreshScope = this
             try {
                 val (session, feed) = engine.openHome(prefs.priority, prefs.mirrors, force) { partial ->
-                    if (previous.isEmpty && isActive) {
-                        homeState.value = HomeState(partial)
+                    refreshScope.launch {
+                        if (homeGeneration == gen && previous.isEmpty) {
+                            homeState.value = HomeState(partial, loading = true)
+                        }
                     }
                 }
-                pager = session
-                homeState.value = HomeState(feed, loading = false)
+                ensureActive()
+                if (homeGeneration == gen) {
+                    pager = session
+                    homeState.value = HomeState(feed, loading = false)
+                }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                homeState.value = HomeState(previous.copy(hasMore = false), loading = false)
-                failure(e)
+                if (homeGeneration == gen) {
+                    homeState.value = HomeState(previous.copy(hasMore = false, canRetry = false), loading = false)
+                    failure(e)
+                }
             }
         }
     }
 
     fun loadMore(retry: Boolean = false) {
-        val session = pager ?: return
+        val session = pager ?: run {
+            if (retry) refresh(force = true)
+            return
+        }
         val state = home.value
         if (state.loading || state.loadingMore || !(state.feed.hasMore || retry && state.feed.canRetry)) return
+        val gen = homeGeneration
         homeState.value = state.copy(loadingMore = true)
         feedsJob = viewModelScope.launch {
             try {
-                homeState.value = HomeState(session.next(retry), loading = false)
+                val nextFeed = session.next(retry)
+                ensureActive()
+                if (homeGeneration == gen) {
+                    homeState.value = HomeState(nextFeed, loading = false)
+                }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                homeState.value = state.copy(feed = state.feed.copy(hasMore = false, canRetry = true))
-                failure(e)
+                if (homeGeneration == gen) {
+                    homeState.value = state.copy(
+                        feed = state.feed.copy(hasMore = false, canRetry = true),
+                        loading = false,
+                        loadingMore = false
+                    )
+                    failure(e)
+                }
             }
         }
     }
@@ -193,10 +224,13 @@ class KomaModel(val app: KomaApp) : AndroidViewModel(app) {
         detailJob = action {
             resolving.value = true
             val m = try { resolve(input) } finally { resolving.value = false }
-            details.value = dao.item(m.key)?.manga ?: m
+            val existing = dao.item(m.key)?.manga
+            val initial = if (existing != null) mergeMangaPair(existing, m, sources::languageOf) else m
+            details.value = initial
             detailsError.value = null
+            detailsVerifyUrl.value = null
             navigate()
-            loadDetails(m)
+            loadDetails(initial)
         }
     }
 
@@ -208,22 +242,136 @@ class KomaModel(val app: KomaApp) : AndroidViewModel(app) {
 
     private suspend fun loadDetails(m: Manga) {
         detailsError.value = null
+        detailsVerifyUrl.value = null
         detailsBusy.value = true
+        var primaryLoaded = false
+        var loadedFull = m
+        var primaryChapters: List<Chapter> = emptyList()
         try {
             if (m.sourceId == "local") return
             val source = sources.source(m.sourceId)
-            val full = withContext(Dispatchers.IO) { source.getDetails(m) }.let {
-                it.copy(anilistId = m.anilistId ?: it.anilistId, malId = m.malId ?: it.malId)
-            }
+            val fetchedDetails = withContext(Dispatchers.IO) { source.getDetails(m) }
+            val full = mergeMangaPair(fetchedDetails, m, sources::languageOf)
+            loadedFull = full
             details.value = full
             storage.merge(full, emptyList())
-            val chapters = withContext(Dispatchers.IO) { source.getChapters(full) }
-            storage.merge(full, chapters)
+            primaryChapters = withContext(Dispatchers.IO) { source.getChapters(full) }
+            val primaryLangs = primaryChapters.map { it.language.lowercase().substringBefore('-') }
+                .filter(String::isNotBlank)
+                .distinct()
+            val fullWithLangs = if (primaryLangs.isNotEmpty()) {
+                full.copy(languages = primaryLangs)
+            } else full
+            loadedFull = fullWithLangs
+            details.value = fullWithLangs
+            storage.merge(fullWithLangs, primaryChapters)
+            primaryLoaded = true
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            detailsError.value = e.message ?: "Источник не отвечает"
-            if (e is VerificationRequired) challenge.value = Challenge(e.url, ::retryDetails)
-        } finally { detailsBusy.value = false }
+            val hasCachedChapters = withContext(Dispatchers.IO) { dao.chapterList(m.key).isNotEmpty() }
+            if (e is VerificationRequired) {
+                detailsVerifyUrl.value = e.url
+                // Never slam a blocking modal dialog over Details; offer inline Notice trigger instead.
+                detailsError.value = if (hasCachedChapters) {
+                    "Источник запросил проверку (показаны сохранённые главы)"
+                } else {
+                    e.message ?: "Источник требует проверки в браузере"
+                }
+            } else {
+                detailsError.value = e.message ?: "Источник не отвечает"
+            }
+        } finally {
+            detailsBusy.value = false
+        }
+
+        if (primaryLoaded) {
+            loadAlternateLanguages(loadedFull, primaryChapters)
+        }
+    }
+
+    private suspend fun loadAlternateLanguages(primary: Manga, primaryChapters: List<Chapter>) {
+        try {
+            val enriched = withContext(Dispatchers.IO) {
+                sources.enrichMetadata(listOf(primary)).firstOrNull() ?: primary
+            }
+            if (enriched != primary) {
+                details.value = enriched
+                storage.merge(enriched, emptyList())
+            }
+            val primaryLangs = primaryChapters
+                .mapTo(hashSetOf()) { it.language.lowercase().substringBefore('-') }
+                .filter(String::isNotBlank)
+                .toHashSet()
+            val existingAltSourceIds = enriched.altSources.mapTo(hashSetOf()) { it.sourceId }
+            val discovered = withContext(Dispatchers.IO) {
+                sources.discoverAlternateSources(
+                    manga = enriched,
+                    priority = settings.value.priority,
+                    existingSourceIds = existingAltSourceIds,
+                    coveredLanguages = primaryLangs
+                )
+            }
+            var updated = enriched
+            for (alt in discovered) {
+                updated = mergeMangaPair(updated, alt, sources::languageOf)
+            }
+            val refs = updated.altSources
+            if (refs.isEmpty()) {
+                if (updated != enriched) {
+                    details.value = updated
+                    storage.merge(updated, emptyList())
+                }
+                return
+            }
+
+            val priorityOrder = settings.value.priority
+            val orderedRefs = refs.sortedBy { ref ->
+                val idx = priorityOrder.indexOf(ref.sourceId)
+                if (idx >= 0) idx else Int.MAX_VALUE
+            }
+            val fetchedByRef = withContext(Dispatchers.IO) {
+                coroutineScope {
+                    orderedRefs.map { ref ->
+                        async {
+                            ref to try {
+                                withTimeoutOrNull(6_500L) {
+                                    val altManga = updated.copy(
+                                        id = ref.id,
+                                        sourceId = ref.sourceId,
+                                        url = ref.url,
+                                        extra = ref.extra
+                                    )
+                                    sources.source(ref.sourceId).getChapters(altManga)
+                                }.orEmpty()
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                emptyList()
+                            }
+                        }
+                    }.map { it.await() }
+                }
+            }
+
+            val claimedLangs = primaryLangs.toMutableSet()
+            val extraChapters = mutableListOf<Chapter>()
+            for ((_, chList) in fetchedByRef) {
+                val byLang = chList.groupBy { it.language.lowercase().substringBefore('-') }
+                for ((lang, group) in byLang) {
+                    if (lang.isBlank() || lang in claimedLangs) continue
+                    claimedLangs += lang
+                    extraChapters.addAll(group)
+                }
+            }
+            val allLangs = claimedLangs.filter(String::isNotBlank).ifEmpty { updated.languages }.distinct()
+            val finalManga = updated.copy(languages = allLangs)
+            details.value = finalManga
+            storage.merge(finalManga, extraChapters)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Alternate language discovery is strictly best-effort; never fail the primary Details screen.
+        }
     }
 
     fun progress(book: Reading, page: Int, size: Int) = action {

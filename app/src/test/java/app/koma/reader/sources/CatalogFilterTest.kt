@@ -8,7 +8,10 @@ import app.koma.reader.core.Manga
 import app.koma.reader.core.OriginType
 import app.koma.reader.core.PublishStatus
 import app.koma.reader.core.SearchFilter
+import app.koma.reader.core.bayesianRating
 import app.koma.reader.core.canonicalGenreOrNull
+import app.koma.reader.core.displayTitle
+import app.koma.reader.core.languageTag
 import app.koma.reader.storage.ChapterItem
 import app.koma.reader.storage.DownloadTask
 import app.koma.reader.storage.Feed
@@ -271,7 +274,7 @@ class CatalogFilterTest {
                     """[{"id":2,"name":"Berserk","russian":"Берсерк","kind":"manga","aired_on":"1989-08-25",
                         "image":{"original":"/system/mangas/original/2.jpg"},"score":"9.46","url":"/mangas/2-berserk"}]"""
                 }
-                "api.mangadex.org" -> """{"data":[{"id":"dex-2","attributes":{
+                "api.mangadex.org" -> """{"result":"ok","data":[{"id":"dex-2","attributes":{
                     "title":{"en":"Berserk"},"year":1989,"links":{"mal":"2","al":"30002"}}}]}"""
                 else -> throw IOException("Unexpected host")
             }
@@ -287,24 +290,60 @@ class CatalogFilterTest {
         assertEquals(30002, match.anilistId)
     }
 
-    @Test fun homeGoesBeyondPriorityAndReusesCachedPagesWhenOffline() = runBlocking {
-        val dao = FakeKomaDao()
-        val calls = ConcurrentHashMap.newKeySet<String>()
+    @Test fun resolveFallsBackBeyondPriorityWhenTitleMissingThere() = runBlocking {
         val sources = recorded { req ->
-            calls.add(req.url.host)
-            if (req.url.host != "shikimori.io") throw IOException("Offline")
-            (1..22).joinToString(",", "[", "]") { id ->
-                """{"id":$id,"name":"Real $id","kind":"manga","image":{"original":"/cover/$id.jpg"}}"""
+            when (req.url.host) {
+                "api.mangadex.org" -> """{"result":"ok","data":[{"id":"dex-7","attributes":{
+                    "title":{"en":"Vagabond"},"year":1998,"links":{"mal":"656","al":"30656"}}}]}"""
+                else -> throw IOException("Not found on ${req.url.host}")
             }
         }
-        val first = RecommendationEngine(sources, dao).openHome(listOf("mangadex"), emptyMap(), false) {}.second
-        assertTrue(calls.size > 10)
-        assertTrue("graphql.anilist.co" in calls)
+        val origin = Manga("30656", "anilist", "Vagabond", year = 1998, anilistId = 30656, malId = 656)
+        val match = sources.resolve(origin, listOf("remanga"))
+        assertEquals("mangadex:dex-7", match.key)
+        assertEquals(30656, match.anilistId)
+        assertEquals(656, match.malId)
+    }
+
+    @Test fun homeRecommendationsUseOnlyEnabledSourcesAndReuseCachedPagesWhenOffline() = runBlocking {
+        val dao = FakeKomaDao()
+        val calls = ConcurrentHashMap.newKeySet<String>()
+        val remangaFixture = checkNotNull(javaClass.getResourceAsStream("/sources/remanga-search.json"))
+            .bufferedReader().use { it.readText() }
+        fun dexList(prefix: String, count: Int) = (1..count).joinToString(",", """{"result":"ok","data":[""", "]}") { id ->
+            """{"id":"$prefix-$id","attributes":{"title":{"en":"$prefix Title $id"},"altTitles":[],"status":"ongoing","year":2020,"tags":[]},
+               "relationships":[{"type":"cover_art","attributes":{"fileName":"c$id.jpg"}}]}"""
+        }
+        val sources = recorded { req ->
+            calls.add(req.url.host)
+            when {
+                req.url.host == "api.mangadex.org" && req.url.encodedPath.contains("/statistics/manga") ->
+                    """{"result":"ok","statistics":{}}"""
+                req.url.host == "api.mangadex.org" && req.url.queryParameter("order[rating]") != null ->
+                    dexList("rating", 10)
+                req.url.host == "api.mangadex.org" && req.url.queryParameter("order[latestUploadedChapter]") != null ->
+                    dexList("latest", 10)
+                req.url.host == "api.mangadex.org" ->
+                    dexList("pop", 20)
+                req.url.host == "api.remanga.org" ->
+                    remangaFixture
+                else -> throw IOException("Offline")
+            }
+        }
+        val first = RecommendationEngine(sources, dao).openHome(listOf("mangadex", "remanga"), emptyMap(), false) {}.second
         assertTrue("api.mangadex.org" in calls)
-        assertEquals(8, first.hero.size)
-        assertEquals(14, first.recommendations.size)
+        assertTrue("api.remanga.org" in calls)
+        assertFalse("Disabled Shikimori must not be polled for recommendations", "shikimori.io" in calls)
+        assertFalse(
+            "Disabled non-priority parsers must not be polled",
+            calls.any { "baozimh" in it || "manhuagui" in it || "rawkuma" in it || "readmanga" in it }
+        )
+        assertTrue(first.hero.isNotEmpty())
+        assertTrue(first.recommendations.isNotEmpty())
+        assertTrue(first.recommendations.all { it.sourceId in setOf("mangadex", "remanga") })
+
         val offline = RecommendationEngine(recorded { throw IOException("Offline") }, dao)
-        val cached = offline.openHome(listOf("mangadex"), emptyMap(), true) {}.second
+        val cached = offline.openHome(listOf("mangadex", "remanga"), emptyMap(), true) {}.second
         assertEquals(first.hero, cached.hero)
         assertEquals(first.recommendations, cached.recommendations)
     }
@@ -581,6 +620,288 @@ class CatalogFilterTest {
         val res = sources.browse(SearchFilter(query = "Title", sourceId = "mangadex"))
         assertEquals(1, res.size)
         assertEquals("mangadex:dup-1", res.single().key)
+    }
+
+    @Test fun bayesianRatingAndRankCatalogResultsDemoteSingleVoteTenOutOfTen() {
+        val junk = Manga("junk", "remanga", "One Vote Gem", rating = 10.0, ratingVotes = 1)
+        val hit = Manga("hit", "remanga", "Established Hit", rating = 8.9, ratingVotes = 2500)
+        val unrated = Manga("none", "remanga", "No Rating", rating = null)
+
+        assertTrue(bayesianRating(8.9, 2500) > bayesianRating(10.0, 1))
+        val byRating = rankCatalogResults(listOf(unrated, junk, hit), CatalogSort.RATING, isTextSearch = false)
+        assertEquals(listOf("hit", "junk", "none"), byRating.map { it.id })
+
+        val byPopular = rankCatalogResults(listOf(junk, hit), CatalogSort.POPULAR, isTextSearch = false)
+        assertEquals(listOf("hit", "junk"), byPopular.map { it.id })
+    }
+
+    @Test fun remangaPopularAndRatingUseVotesOrderingNeverUnfilteredMinusRating() = runBlocking {
+        val fixture = checkNotNull(javaClass.getResourceAsStream("/sources/remanga-search.json"))
+            .bufferedReader().use { it.readText() }
+        val orderings = mutableListOf<String?>()
+        val sources = recorded { req ->
+            orderings += req.url.queryParameter("ordering")
+            fixture
+        }
+        sources.browse(SearchFilter(sort = CatalogSort.POPULAR, sourceId = "remanga"), page = 0)
+        sources.browse(SearchFilter(sort = CatalogSort.RATING, sourceId = "remanga"), page = 0)
+        assertEquals(listOf("-votes", "-votes"), orderings)
+    }
+
+    @Test fun displayTitlePrefersDeviceLanguageAndFallsBackCleanly() {
+        val manga = Manga(
+            id = "sl",
+            sourceId = "mangadex",
+            title = "Solo Leveling",
+            aliases = listOf("Поднятие уровня в одиночку (Новелла)", "Поднятие уровня в одиночку", "俺だけレベルアップな件", "나 혼자만 레벨업")
+        )
+        assertEquals("Поднятие уровня в одиночку", manga.displayTitle("ru"))
+        assertEquals("Solo Leveling", manga.displayTitle("en"))
+        assertEquals("俺だけレベルアップな件", manga.displayTitle("ja"))
+        assertEquals("나 혼자만 레벨업", manga.displayTitle("ko"))
+    }
+
+    @Test fun mergeMultilingualCombinesLanguagesAndAltSourcesIntoSingleCard() {
+        val ruCard = Manga(
+            id = "solo-ru",
+            sourceId = "remanga",
+            title = "Поднятие уровня в одиночку",
+            aliases = listOf("Solo Leveling"),
+            rating = 9.4,
+            ratingVotes = 12000,
+            languages = listOf("ru")
+        )
+        val multiCard = Manga(
+            id = "solo-md",
+            sourceId = "mangadex",
+            title = "Solo Leveling",
+            rating = 9.1,
+            ratingVotes = 45000,
+            languages = listOf("en", "ja")
+        )
+        val merged = mergeMultilingual(listOf(ruCard, multiCard)) { id ->
+            when (id) {
+                "remanga" -> "ru"
+                "mangadex" -> "multi"
+                else -> null
+            }
+        }
+        assertEquals(1, merged.size)
+        val single = merged.single()
+        assertEquals("remanga:solo-ru", single.key)
+        assertEquals(listOf("ru", "en", "ja"), single.languages)
+        assertEquals("RU/EN +1", single.languageTag("ru", maxShown = 2))
+        assertEquals("RU/EN/JA", single.languageTag("ru", maxShown = 3))
+        assertEquals(1, single.altSources.size)
+        assertEquals("mangadex", single.altSources.single().sourceId)
+        assertEquals("solo-md", single.altSources.single().id)
+    }
+
+    @Test fun enrichMetadataAddsForeignRatingsAndRussianTitlesFromBatchApis() = runBlocking {
+        val sources = recorded { req ->
+            when (req.url.host) {
+                "graphql.anilist.co" -> """
+                    {"data":{"p0":{"media":[{
+                      "id":86082,"idMal":85781,"averageScore":88,"meanScore":87,"popularity":95000,
+                      "title":{"english":"Delicious in Dungeon","romaji":"Dungeon Meshi","native":"ダンジョン飯"},
+                      "synonyms":[]
+                    }]}}}
+                """.trimIndent()
+                "shikimori.io" -> """
+                    [{"id":85781,"name":"Dungeon Meshi","russian":"Подземелье вкусностей","score":"8.75"}]
+                """.trimIndent()
+                else -> throw IOException("Unexpected host ${req.url.host}")
+            }
+        }
+        val foreignCard = Manga(
+            id = "dm-1",
+            sourceId = "kt-en",
+            title = "Dungeon Meshi",
+            languages = listOf("en")
+        )
+        val enriched = sources.enrichMetadata(listOf(foreignCard), deviceLang = "ru").single()
+        assertEquals(8.8, enriched.rating ?: 0.0, 0.001)
+        assertEquals(85781, enriched.malId)
+        assertEquals("Подземелье вкусностей", enriched.displayTitle("ru"))
+
+        // Offline failure never throws and returns original list cleanly.
+        val offlineSources = recorded { throw IOException("Offline") }
+        val intact = offlineSources.enrichMetadata(listOf(foreignCard), deviceLang = "ru")
+        assertEquals(listOf(foreignCard), intact)
+
+        // When device language is EN, a Cyrillic-only Russian card gets its English/Romaji title via Shikimori search.
+        val ruToEnSources = recorded { req ->
+            when (req.url.host) {
+                "shikimori.io" -> """
+                    [{"id":123,"name":"Battle Through the Heavens","russian":"Расколотая битвой синева небес","score":"8.2"}]
+                """.trimIndent()
+                else -> throw IOException("Unexpected host ${req.url.host}")
+            }
+        }
+        val ruOnly = Manga(
+            id = "btth",
+            sourceId = "readmanga",
+            title = "Расколотая битвой синева небес",
+            rating = 8.4,
+            languages = listOf("ru")
+        )
+        val localizedEn = ruToEnSources.enrichMetadata(listOf(ruOnly), deviceLang = "en").single()
+        assertEquals("Battle Through the Heavens", localizedEn.displayTitle("en"))
+        assertEquals("Расколотая битвой синева небес", localizedEn.displayTitle("ru"))
+
+        // Russian manhwa on MangaBuff with minor inflection diff falls back to ReManga search for score & EN title.
+        val mangaBuffFallbackSources = recorded { req ->
+            when (req.url.host) {
+                "shikimori.io" -> "[]"
+                "api.remanga.org" -> """
+                    {"results":[{"main_name":"Выживая в игре за варвара","secondary_name":"Survive as a barbarian in-game","avg_rating":"9.6","total_votes":2988237}]}
+                """.trimIndent()
+                else -> throw IOException("Unexpected host ${req.url.host}")
+            }
+        }
+        val mbCard = Manga(
+            id = "barbarian",
+            sourceId = "mangabuff",
+            title = "Выживание в игре за варвара",
+            languages = listOf("ru")
+        )
+        val enrichedMb = mangaBuffFallbackSources.enrichMetadata(listOf(mbCard), deviceLang = "en").single()
+        assertEquals(9.6, enrichedMb.rating ?: 0.0, 0.001)
+        assertEquals("Survive as a barbarian in-game", enrichedMb.displayTitle("en"))
+    }
+
+    @Test fun multilingualQueryExpandsRuAndJapaneseQueriesAndRanksExactMatchFirst() = runBlocking {
+        val dexQueries = mutableListOf<String?>()
+        val sources = recorded { req ->
+            when (req.url.host) {
+                "api.remanga.org" -> """
+                    {"results":[{"id":77,"main_name":"Человек-бензопила","secondary_name":"Chainsaw Man",
+                      "another_name":"チェンソーマン","dir":"chainsaw-man","issue_year":2018,"avg_rating":"9.2",
+                      "total_votes":500000,"cover":{"mid":"/c.webp"}}]}
+                """.trimIndent()
+                "shikimori.io" -> """
+                    [{"id":116778,"name":"Chainsaw Man","russian":"Человек-бензопила","score":"8.75"}]
+                """.trimIndent()
+                "graphql.anilist.co" -> """
+                    {"data":{"Page":{"media":[{
+                      "id":105778,"idMal":116778,"countryOfOrigin":"JP","averageScore":87,"popularity":300000,
+                      "title":{"english":"Chainsaw Man","romaji":"Chainsaw Man","native":"チェンソーマン"},
+                      "synonyms":["Человек-бензопила"],
+                      "coverImage":{"extraLarge":"https://img/csm.jpg"},"startDate":{"year":2018},
+                      "genres":["Action"],"description":"","siteUrl":"https://anilist.co/manga/105778"
+                    }]}}}
+                """.trimIndent()
+                "api.mangadex.org" -> {
+                    dexQueries += req.url.queryParameter("title")
+                    """
+                        {"result":"ok","data":[
+                          {"id":"md-csm","attributes":{"title":{"en":"Chainsaw Man"},"altTitles":[],"status":"ongoing","year":2018,"tags":[],
+                           "availableTranslatedLanguages":["en","ja"]},
+                           "relationships":[{"type":"cover_art","attributes":{"fileName":"csm.jpg"}}]}
+                        ]}
+                    """.trimIndent()
+                }
+                else -> throw IOException("Unexpected host ${req.url.host}")
+            }
+        }
+
+        // Russian query resolves Latin + Japanese aliases and queries MangaDex with English title.
+        val ruExpanded = sources.expandMultilingualQuery("Человек-бензопила")
+        assertEquals("Chainsaw Man", ruExpanded.latin)
+        assertEquals("Человек-бензопила", ruExpanded.russian)
+        assertEquals("チェンソーマン", ruExpanded.japanese)
+
+        val mdResult = sources.browse(SearchFilter(query = "Человек-бензопила", sourceId = "mangadex"))
+        assertEquals("Chainsaw Man", dexQueries.first())
+        assertEquals("Chainsaw Man", mdResult.single().title)
+
+        // Japanese query resolves Latin + Russian aliases so all languages merge into #1 result.
+        val jaExpanded = sources.expandMultilingualQuery("チェンソーマン")
+        assertEquals("Chainsaw Man", jaExpanded.latin)
+        assertEquals("Человек-бензопила", jaExpanded.russian)
+
+        val noisy = Manga("noise", "mangadex", "Chainsaw Parody Side Story", languages = listOf("en"))
+        val ruExact = Manga("ru-1", "remanga", "Человек-бензопила", languages = listOf("ru"))
+        val enExact = Manga("en-1", "mangadex", "Chainsaw Man", languages = listOf("en", "ja"))
+        val prepared = attachQueryVariantsToMatches(listOf(noisy, ruExact, enExact), jaExpanded)
+        val merged = mergeMultilingual(prepared) { if (it == "remanga") "ru" else "multi" }
+        val ranked = rankSearchResults(merged, jaExpanded)
+        assertEquals(2, ranked.size)
+        assertEquals("Chainsaw Man", ranked.first().displayTitle("en"))
+        assertEquals("Человек-бензопила", ranked.first().displayTitle("ru"))
+        assertEquals(listOf("ru", "en", "ja"), ranked.first().languages)
+    }
+
+    @Test fun russianSearchNeverHijackedByRemangaDoujinshiOrUnenabledChineseParsers() = runBlocking {
+        val contactedHosts = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+        val sources = recorded { req ->
+            contactedHosts += req.url.host
+            when (req.url.host) {
+                // Reproduces real-world DMCA on ReManga: only a fan doujinshi mentions Chainsaw Man in another_name.
+                "api.remanga.org" -> """
+                    {"results":[{"id":999,"main_name":"Человекбензопила История Химено Аки и Табака",
+                      "secondary_name":"The Story of Himeno, Aki and Tobacco",
+                      "another_name":"Chainsaw Man / Человек-бензопила / チェンソーマン / 电锯人 / 鏈鋸人",
+                      "dir":"himeno-aki","issue_year":2021,"avg_rating":"8.0","total_votes":218,"cover":{"mid":"/h.webp"}}]}
+                """.trimIndent()
+                "shikimori.io" -> throw IOException("Shikimori unreachable")
+                "api.mangadex.org" -> """
+                    {"result":"ok","data":[
+                      {"id":"md-csm","attributes":{
+                        "title":{"en":"Chainsaw Man"},
+                        "altTitles":[{"ru":"Человек-бензопила"},{"ja":"チェンソーマン"},{"zh":"电锯人"}],
+                        "originalLanguage":"ja","status":"ongoing","year":2018,"tags":[],
+                        "availableTranslatedLanguages":["en","ja"]},
+                       "relationships":[{"type":"cover_art","attributes":{"fileName":"csm.jpg"}}]}
+                    ]}
+                """.trimIndent()
+                "graphql.anilist.co" -> """{"data":{"Page":{"media":[]}}}"""
+                else -> throw IOException("Unexpected source polled: ${req.url.host}")
+            }
+        }
+
+        val expanded = sources.expandMultilingualQuery("человек бензопила")
+        assertEquals("Chainsaw Man", expanded.latin)
+        assertNotEquals("The Story of Himeno, Aki and Tobacco", expanded.latin)
+        assertNull("JP manga must not emit a Chinese alias unless origin is CN", expanded.chinese)
+
+        val results = sources.browse(
+            filter = SearchFilter(query = "человек бензопила"),
+            priority = listOf("mangadex", "remanga")
+        )
+        assertTrue(results.any { it.displayTitle("en") == "Chainsaw Man" })
+        assertFalse(
+            "Unenabled Chinese/CJK parsers must never be contacted during normal text search: $contactedHosts",
+            contactedHosts.any { host ->
+                listOf("baozimh", "komiic", "manhuagui", "webtoons", "rawkuma", "seiga", "naver").any { it in host }
+            }
+        )
+
+        // matchTitle must link edition-suffixed EN manga to RU source even with +-1 year drift and 2 editions.
+        val coloredEn = Manga(
+            id = "md-color",
+            sourceId = "mangadex",
+            title = "Chainsaw Man - Digital Colored Comics",
+            aliases = listOf("Человек-бензопила"),
+            year = 2018
+        )
+        val ruCandidates = listOf(
+            Manga("rm-1", "kt-readmanga_ru", "Человек-бензопила (Цветная версия)", year = 2019, ratingVotes = 200),
+            Manga("rm-2", "kt-readmanga_ru", "Человек-бензопила / Chainsaw Man", year = 2019, ratingVotes = 5000)
+        )
+        val matched = matchTitle(coloredEn, setOf("chainsawmandigitalcoloredcomics", "человекбензопила"), ruCandidates)
+        assertEquals("rm-2", matched?.id)
+
+        // Unicode multiplication sign (SPY×FAMILY) must match ASCII "Spy x Family" and EN fallback parsers exist.
+        assertTrue(sources.descriptors.any { it.id == "kt-weebcentral" && it.language == "en" })
+        assertTrue(sources.descriptors.any { it.id == "kt-mangapill" && it.language == "en" })
+        val mdSpy = Manga("md-spy", "mangadex", "SPY\u00D7FAMILY", year = 2019, languages = listOf("ru", "zh"))
+        val wcSpy = Manga("wc-spy", "kt-weebcentral", "Spy x Family", year = 2019, languages = listOf("en"))
+        val spyMatched = matchTitle(mdSpy, setOf("spyxfamily"), listOf(wcSpy))
+        assertEquals("wc-spy", spyMatched?.id)
+        val spyMerged = mergeMultilingual(listOf(mdSpy, wcSpy)) { if (it == "kt-weebcentral") "en" else "multi" }
+        assertEquals(1, spyMerged.size)
+        assertEquals(listOf("ru", "en", "zh"), spyMerged.single().languages)
     }
 
     private class FakeKomaDao(

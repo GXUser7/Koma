@@ -58,12 +58,24 @@ fun Details(m: Manga) {
         }
     }
     val scheme = seed?.let { color ->
-        val accent = if (dark) lerp(color,Color.White,.56f) else lerp(color,Color.Black,.43f)
-        base.copy(primary = accent, onPrimary = if (accent.luminance() < .3f) Color.White else Color.Black,
-            primaryContainer = lerp(base.surface,color, if (dark) .36f else .22f),
-            onPrimaryContainer = base.onSurface, surface = lerp(base.surface, color,.045f),
-            surfaceContainer = lerp(base.surfaceContainer, color,.088f),
-            surfaceContainerHigh = lerp(base.surfaceContainerHigh, color,.085f))
+        val accent = if (dark) lerp(color, Color.White, .56f) else lerp(color, Color.Black, .43f)
+        val surfaceTint = lerp(base.surface, color, .045f)
+        val containerTint = lerp(base.surfaceContainer, color, .088f)
+        val containerHighTint = lerp(base.surfaceContainerHigh, color, .10f)
+        val containerHighestTint = lerp(base.surfaceContainerHighest, color, if (dark) .14f else .09f)
+        val secondaryTint = lerp(base.surfaceContainerHigh, color, if (dark) .22f else .14f)
+        base.copy(
+            primary = accent,
+            onPrimary = if (accent.luminance() < .3f) Color.White else Color.Black,
+            primaryContainer = lerp(base.surface, color, if (dark) .36f else .22f),
+            onPrimaryContainer = base.onSurface,
+            secondaryContainer = secondaryTint,
+            onSecondaryContainer = base.onSurface,
+            surface = surfaceTint,
+            surfaceContainer = containerTint,
+            surfaceContainerHigh = containerHighTint,
+            surfaceContainerHighest = containerHighestTint
+        )
     } ?: base
     MaterialTheme(colorScheme = scheme) {
         Surface(Modifier.fillMaxSize(), color = C.surface) {
@@ -141,22 +153,33 @@ private fun ChapterList(m: Manga) {
     val prefs by model.settings.collectAsStateWithLifecycle()
     val saved by remember(m.key) { model.dao.observe(m.key) }.collectAsStateWithLifecycle(null)
     val book = saved ?: LibraryItem(m)
+    val activeManga = book.manga
     val chapters by remember(m.key) { model.dao.chapters(m.key) }.collectAsStateWithLifecycle(emptyList())
     val busy by model.detailsBusy.collectAsStateWithLifecycle()
     val error by model.detailsError.collectAsStateWithLifecycle()
+    val verifyUrl by model.detailsVerifyUrl.collectAsStateWithLifecycle()
     val tasks by model.tasks.collectAsStateWithLifecycle()
-    val languages = remember(chapters) { chapters.map { it.chapter.language }.distinct() }
+    val languages = remember(chapters) {
+        val order = listOf("ru", "en", "ja", "ko", "zh")
+        chapters.map { it.chapter.language }.distinct().sortedWith(
+            compareBy<String> { code ->
+                val norm = code.lowercase().substringBefore('-').substringBefore('_')
+                order.indexOf(norm).let { if (it >= 0) it else Int.MAX_VALUE }
+            }.thenBy { it }
+        )
+    }
     var lang by rememberSaveable(m.key) { mutableStateOf("") }
     val lastReadLang = remember(chapters, book.chapterKey) {
         chapters.find { it.key == book.chapterKey }?.chapter?.language
     }
     val selected = resolveSelectedLanguage(lang, languages, lastReadLang)
     val entries = remember(chapters, selected) { chapters.filter { it.chapter.language == selected } }
+    val activeSourceId = entries.firstOrNull()?.chapter?.sourceId ?: activeManga.sourceId
     val newest = prefs.chaptersNewest
     val visible = remember(entries, newest) { orderChapters(entries, newest) }
     val read = entries.find { it.key == book.chapterKey && !it.read }
         ?: entries.lastOrNull { !it.read } ?: entries.firstOrNull()
-    val sourceLanguage = remember(m.sourceId) { model.sourceLanguage(m.sourceId) }
+    val sourceLanguage = remember(activeSourceId) { model.sourceLanguage(activeSourceId) }
     val showAutoRu = shouldShowAutoRu(selected, languages, sourceLanguage)
     var binding by remember { mutableStateOf(false) }
     var glossaryOpen by remember { mutableStateOf(false) }
@@ -172,7 +195,7 @@ private fun ChapterList(m: Manga) {
     LazyColumn(Modifier.fillMaxSize().safeDrawingPadding(), contentPadding = PaddingValues(16.dp,12.dp,16.dp,42.dp)) {
         item {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Square(R.drawable.ic_arrow_back, "Назад", action = ops.back)
+                Square(R.drawable.ic_arrow_back, "Назад", tonal = true, action = ops.back)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Square(R.drawable.ic_menu_book, "Глоссарий", true) { glossaryOpen = true }
                     Square(R.drawable.ic_sync, "Трекеры", true) { binding = true }
@@ -180,24 +203,47 @@ private fun ChapterList(m: Manga) {
             }
             Row(Modifier.fillMaxWidth().padding(vertical = 17.dp), horizontalArrangement = Arrangement.spacedBy(14.dp),
                 verticalAlignment = Alignment.Bottom) {
-                Cover(m, Modifier.width(116.dp).height(164.dp).clip(RoundedCornerShape(20.dp)))
+                Cover(activeManga, Modifier.width(116.dp).height(164.dp).clip(RoundedCornerShape(20.dp)))
                 Column(Modifier.padding(bottom = 3.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(m.title, style = MaterialTheme.typography.headlineSmall, maxLines = 4, overflow = TextOverflow.Ellipsis)
-                    if (m.author.isNotBlank()) Text(m.author, style = MaterialTheme.typography.titleSmall, color = C.primary,
+                    Text(activeManga.displayTitle(), style = MaterialTheme.typography.headlineSmall, maxLines = 4, overflow = TextOverflow.Ellipsis)
+                    if (activeManga.author.isNotBlank()) Text(activeManga.author, style = MaterialTheme.typography.titleSmall, color = C.primary,
                         maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    if (m.status.isNotBlank() || m.year != null) Meta(meta(m.status, m.year?.toString()))
-                    Meta(meta(model.label(m.sourceId), languages.joinToString(" / ") { it.uppercase() }))
+                    if (activeManga.status.isNotBlank() || activeManga.year != null) Meta(meta(activeManga.status, activeManga.year?.toString()))
+                    val langDisplay = languages.ifEmpty { activeManga.effectiveLanguages(sourceLanguage) }
+                    Meta(meta(model.label(activeSourceId), langDisplay.joinToString(" / ") { it.uppercase() }))
                 }
             }
-            if (languages.size > 1) Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (languages.size > 1) Row(
+                Modifier.fillMaxWidth().padding(bottom = 10.dp).horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(7.dp)
+            ) {
                 languages.forEach { value ->
-                    FilterChip(value == selected, { lang = value }, { Text(value.uppercase()) }, shape = RoundedCornerShape(8.dp),
-                        leadingIcon = if (value == selected) ({ Symbol(R.drawable.ic_check, size = 15) }) else null)
+                    val label = when (value.lowercase().substringBefore('-')) {
+                        "ru" -> "Русский"
+                        "en" -> "English"
+                        "ja" -> "日本語"
+                        "ko" -> "한국어"
+                        "zh" -> "中文"
+                        else -> value.uppercase()
+                    }
+                    val count = chapters.count { it.chapter.language == value }
+                    ExpressiveChip(
+                        label = "$label · $count",
+                        selected = value == selected,
+                        onClick = { lang = value }
+                    )
                 }
             }
             if (read != null) ReadButton(book, read, entries, ::requestNotificationsIfNeeded)
             if (busy) LinearWavyProgressIndicator(Modifier.fillMaxWidth().padding(vertical = 6.dp))
-            if (error != null) Notice(error!!, model::retryDetails)
+            if (error != null) Notice(error!!) {
+                val url = verifyUrl
+                if (url != null) {
+                    model.challenge.value = Challenge(url, model::retryDetails)
+                } else {
+                    model.retryDetails()
+                }
+            }
             Spacer(Modifier.height(10.dp))
             val actionButtons = detailsActions(local = local, showAutoRu = showAutoRu)
             Connected(
@@ -260,7 +306,7 @@ private fun ChapterList(m: Manga) {
             val task = tasks.firstOrNull { it.key == entry.key }
             val chapterIsRu = isRussianLanguage(ch.language)
             val translateChapter = effectiveAutoRu(book.autoRu, ch.language)
-            Segment(i, entries.size, action = { ops.read(Reading(m, entry, translateChapter)) }) {
+            Segment(i, entries.size, action = { ops.read(Reading(activeManga, entry, translateChapter)) }) {
                 Column(Modifier.weight(1f)) {
                     Name(meta("Глава ${ch.number.short()}",ch.title), 2)
                     Meta(meta(elapsed(ch.publishedAt), ch.language.uppercase(), when {
@@ -309,7 +355,7 @@ private fun ChapterList(m: Manga) {
             dismissButton = { TextButton({ deleting = null }) { Text("Отмена") } })
     }
     if (binding) BindingDialog(book, entries) { binding = false }
-    if (glossaryOpen) GlossaryDialog(m.key, m.title) { glossaryOpen = false }
+    if (glossaryOpen) GlossaryDialog(m.key, activeManga.displayTitle()) { glossaryOpen = false }
 }
 
 @Suppress("DEPRECATION")

@@ -19,11 +19,17 @@ class CoverRequestTest {
         assertEquals("https://a.zazaza.me/", coverReferer(manga.copy(
             sourceId = "kt-readmanga_ru", url = "https://a.zazaza.me/book",
             cover = "https://rm.one-way.work/cover.webp")))
+        assertEquals("https://a.zazaza.me/", coverReferer(manga.copy(
+            sourceId = "kt-readmanga_ru", url = "https://a.zazaza.me/book",
+            cover = "https://staticrm.rmr.rocks/cover.jpg")))
     }
 
     @Test fun skipsLocalAndMismatchedOrInsecureUrls() {
         assertNull(coverReferer(manga.copy(sourceId = "local")))
         assertNull(coverReferer(manga.copy(cover = "https://webtoon-phinf.pstatic.net.example.org/cover")))
+        assertNull(coverReferer(manga.copy(
+            sourceId = "kt-readmanga_ru", url = "https://a.zazaza.me/book",
+            cover = "https://rmr.rocks.evil.example/cover.jpg")))
         assertNull(coverReferer(manga.copy(cover = manga.cover.replace("https:", "http:"))))
         assertNull(coverReferer(manga.copy(url = "file:///private/book")))
         assertNull(coverReferer(manga.copy(url = "http://m.webtoons.com/title")))

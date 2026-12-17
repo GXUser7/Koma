@@ -18,8 +18,8 @@ android {
         applicationId = "app.koma.reader"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.0.0-beta.2"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk { abiFilters += "arm64-v8a" }
         for (tracker in listOf("anilist", "shikimori")) for (key in listOf("client_id", "client_secret")) {
@@ -103,6 +103,18 @@ configurations.configureEach {
 tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
     compilerOptions {
         freeCompilerArgs.add("-Xskip-metadata-version-check")
+    }
+}
+
+tasks.withType<Test>().configureEach {
+    val live = System.getProperty("koma.live") ?: "false"
+    systemProperty("koma.live", live)
+    if (live == "true") {
+        outputs.upToDateWhen { false }
+        testLogging {
+            showStandardStreams = true
+            events("passed", "failed", "skipped")
+        }
     }
 }
 

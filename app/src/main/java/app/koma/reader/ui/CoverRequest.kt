@@ -23,15 +23,21 @@ internal fun coverModel(m: Manga): ImageRequest {
 
 // These image hosts require the publisher's origin. Never include a title path or query.
 internal fun coverReferer(m: Manga): String? {
-    val imageHost = when (m.sourceId) {
-        "kt-webtoons_en", "kt-webtoons_zh" -> "webtoon-phinf.pstatic.net"
-        "kt-naver_webtoon" -> "image-comic.pstatic.net"
-        "kt-readmanga_ru" -> "rm.one-way.work"
-        else -> return null
-    }
     val image = m.cover.toHttpUrlOrNull() ?: return null
-    if (!image.isHttps || image.host != imageHost || image.port != 443) return null
+    if (!image.isHttps || image.port != 443) return null
+    val hostMatches = when (m.sourceId) {
+        "kt-webtoons_en", "kt-webtoons_zh" -> image.host == "webtoon-phinf.pstatic.net"
+        "kt-naver_webtoon" -> image.host == "image-comic.pstatic.net"
+        "kt-readmanga_ru" -> image.host.matchesDomain("one-way.work") ||
+            image.host.matchesDomain("rmr.rocks") ||
+            image.host.matchesDomain("grouple.co")
+        else -> false
+    }
+    if (!hostMatches) return null
     val page = m.url.toHttpUrlOrNull() ?: return null
     if (!page.isHttps || page.port != 443) return null
     return "https://${page.host}/"
 }
+
+private fun String.matchesDomain(domain: String): Boolean =
+    this == domain || endsWith(".$domain")

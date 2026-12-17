@@ -3,6 +3,8 @@
 package app.koma.reader.ui
 
 import androidx.compose.animation.*
+import androidx.compose.animation.core.FastOutLinearInEasing
+import androidx.compose.animation.core.animateIntAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.interaction.*
@@ -38,6 +40,7 @@ import androidx.compose.ui.geometry.*
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.input.pointer.*
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -61,6 +64,7 @@ internal fun ReaderOverlay(
     visible: Boolean,
     edge: FocusDockSide,
     modifier: Modifier = Modifier,
+    enterDelayMs: Int = 0,
     content: @Composable () -> Unit
 ) {
     val density = LocalDensity.current
@@ -79,8 +83,8 @@ internal fun ReaderOverlay(
     AnimatedVisibility(
         visible = visible,
         modifier = modifier,
-        enter = slideIn(tween(200), offset),
-        exit = slideOut(tween(160), offset)
+        enter = slideIn(tween(durationMillis = 200, delayMillis = enterDelayMs), offset),
+        exit = slideOut(tween(durationMillis = 160, easing = FastOutLinearInEasing), offset)
     ) { content() }
 }
 
@@ -316,14 +320,30 @@ fun Reader(book: Reading) {
         }
 
         // Top HUD + Exception-Based Live Translation Status Card
-        Column(
+        val topDensity = LocalDensity.current
+        val bannerGapPx = remember(topDensity) { with(topDensity) { 8.dp.roundToPx() } }
+        var topHudHeightPx by remember { mutableIntStateOf(0) }
+        val bannerOffsetY by animateIntAsState(
+            targetValue = if (hud) topHudHeightPx + bannerGapPx else 0,
+            animationSpec = tween(durationMillis = if (hud) 200 else 160),
+            label = "translationBannerOffsetY"
+        )
+        Box(
             Modifier.align(Alignment.TopCenter)
+                .fillMaxWidth()
                 .statusBarsPadding()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .padding(horizontal = 12.dp, vertical = 10.dp)
         ) {
-            ReaderOverlay(hud, FocusDockSide.TOP) {
-                Surface(shape = RoundedCornerShape(22.dp), color = C.surfaceContainer.copy(.97f), shadowElevation = 6.dp) {
+            ReaderOverlay(
+                visible = hud,
+                edge = FocusDockSide.TOP
+            ) {
+                Surface(
+                    modifier = Modifier.onSizeChanged { if (it.height > 0) topHudHeightPx = it.height },
+                    shape = RoundedCornerShape(22.dp),
+                    color = C.surfaceContainer.copy(.97f),
+                    shadowElevation = 6.dp
+                ) {
                     Row(
                         Modifier.fillMaxWidth().padding(9.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -336,7 +356,7 @@ fun Reader(book: Reading) {
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
-                                    book.manga.title, Modifier.weight(1f, fill = false),
+                                    book.manga.displayTitle(), Modifier.weight(1f, fill = false),
                                     style = MaterialTheme.typography.titleMedium,
                                     maxLines = 1, overflow = TextOverflow.Ellipsis
                                 )
@@ -395,29 +415,31 @@ fun Reader(book: Reading) {
             // Exception-Based Floating Status Card — ONLY visible while translating, finishing neighbor,
             // downloading, missing/incomplete model, or errored. Hidden once current page is ready!
             if (ru && !currentPageReady && hasPages) {
-                TranslationStatusBanner(
-                    status = effectiveStatus,
-                    activeProfile = activeProfile,
-                    modelState = selectedModelState,
-                    finishingNeighborPage = finishingNeighborPage,
-                    inFlightCurrentPage = inFlightCurrentPage,
-                    onJumpToCurrentNow = {
-                        model.requestReaderTranslation(chapter, pages, page, lang, activeProfile, enabled = true, forceImmediate = true)
-                    },
-                    onDownload = {
-                        requestNotificationsIfNeeded(explicit = true)
-                        manager.download(activeProfile)
-                    },
-                    onCancelDownload = { manager.pause(activeProfile) },
-                    onStopTranslation = {
-                        model.stopReaderTranslation(closingReader = false)
-                        translated = false
-                    },
-                    onRetry = {
-                        model.requestReaderTranslation(chapter, pages, page, lang, activeProfile, enabled = true, forceImmediate = true)
-                    },
-                    onChooseModel = { showSheet = true }
-                )
+                Box(Modifier.fillMaxWidth().offset { IntOffset(0, bannerOffsetY) }) {
+                    TranslationStatusBanner(
+                        status = effectiveStatus,
+                        activeProfile = activeProfile,
+                        modelState = selectedModelState,
+                        finishingNeighborPage = finishingNeighborPage,
+                        inFlightCurrentPage = inFlightCurrentPage,
+                        onJumpToCurrentNow = {
+                            model.requestReaderTranslation(chapter, pages, page, lang, activeProfile, enabled = true, forceImmediate = true)
+                        },
+                        onDownload = {
+                            requestNotificationsIfNeeded(explicit = true)
+                            manager.download(activeProfile)
+                        },
+                        onCancelDownload = { manager.pause(activeProfile) },
+                        onStopTranslation = {
+                            model.stopReaderTranslation(closingReader = false)
+                            translated = false
+                        },
+                        onRetry = {
+                            model.requestReaderTranslation(chapter, pages, page, lang, activeProfile, enabled = true, forceImmediate = true)
+                        },
+                        onChooseModel = { showSheet = true }
+                    )
+                }
             }
         }
 
@@ -429,6 +451,7 @@ fun Reader(book: Reading) {
         ReaderOverlay(
             visible = !hud && bgPrefetchPage != null,
             edge = if (focus) FocusDockSide.TOP else FocusDockSide.BOTTOM,
+            enterDelayMs = 90,
             modifier = if (focus) {
                 Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 12.dp)
             } else {
@@ -541,7 +564,7 @@ fun Reader(book: Reading) {
     }
 
     if (showGlossary) {
-        GlossaryDialog(book.manga.key, book.manga.title) { showGlossary = false }
+        GlossaryDialog(book.manga.key, book.manga.displayTitle()) { showGlossary = false }
     }
 }
 

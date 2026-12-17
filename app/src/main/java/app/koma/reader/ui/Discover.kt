@@ -8,6 +8,8 @@ package app.koma.reader.ui
 
 import android.os.Build
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.slideInHorizontally
@@ -82,8 +84,11 @@ import app.koma.reader.R
 import app.koma.reader.core.Manga
 import app.koma.reader.core.RecommendationShelf
 import app.koma.reader.core.SearchFilter
+import app.koma.reader.core.displayTitle
+import app.koma.reader.core.languageTag
 import app.koma.reader.storage.LibraryItem
 import coil3.compose.AsyncImage
+import coil3.request.crossfade
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlin.math.abs
@@ -147,7 +152,22 @@ fun Discover(openSearch: (SearchFilter) -> Unit) {
     val feed = home.feed
     val heroItems = feed.hero
     val recommendations = feed.recommendations
-    var activeHero by remember(heroItems) { mutableStateOf(heroItems.firstOrNull()) }
+    var activeHero by remember { mutableStateOf<Manga?>(null) }
+    val shownHero = remember(heroItems, activeHero) {
+        activeHero?.let { cur -> heroItems.firstOrNull { it.key == cur.key } } ?: heroItems.firstOrNull()
+    }
+    val spotlight = remember(feed.hero, feed.shelves, recommendations) {
+        val primaryKey = feed.hero.firstOrNull()?.key
+        val pool = buildList {
+            feed.shelves.forEach { addAll(it.items.take(4)) }
+            addAll(recommendations.take(8))
+            feed.hero.drop(1).forEach(::add)
+        }.filter { it.key != primaryKey }.distinctBy { it.key }
+        pool.firstOrNull { it.description.isNotBlank() && it.rating != null }
+            ?: pool.firstOrNull { it.description.isNotBlank() }
+            ?: pool.firstOrNull { it.rating != null }
+            ?: pool.firstOrNull()
+    }
 
     LaunchedEffect(scroll, recommendations.size, feed.hasMore, home.loading) {
         if (home.loading || !feed.hasMore) return@LaunchedEffect
@@ -165,8 +185,9 @@ fun Discover(openSearch: (SearchFilter) -> Unit) {
         onRefresh = { model.refresh() },
         modifier = Modifier.fillMaxSize()
     ) {
-        Box(Modifier.fillMaxSize()) {
-            AmbientHeroGlow(activeHero, isSystemInDarkTheme())
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val heroTopSpacer = (maxHeight * 0.085f).coerceIn(36.dp, 84.dp)
+            AmbientHeroGlow(shownHero, isSystemInDarkTheme())
             LazyColumn(
                 modifier = Modifier
                     .fillMaxSize()
@@ -174,23 +195,24 @@ fun Discover(openSearch: (SearchFilter) -> Unit) {
                 state = scroll,
                 contentPadding = PaddingValues(top = 12.dp, bottom = 112.dp)
             ) {
-                // Home header: ONLY "Обзор" + Search button (NO Filters button on Home!)
+                // 1c Editorial Home header: "Обзор" + Settings (Search is right under thumb in 1c Context FAB)
                 item(key = "home-header") {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp)
-                            .padding(bottom = 14.dp),
+                            .padding(bottom = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text("Обзор", style = MaterialTheme.typography.headlineMedium)
-                        Square(R.drawable.ic_search, "Поиск", action = { openSearch(SearchFilter()) })
+                        Square(R.drawable.ic_settings, "Настройки", action = ops.settings)
                     }
                 }
 
                 if (heroItems.isNotEmpty()) {
                     item(key = "home-hero") {
+                        Spacer(Modifier.height(heroTopSpacer))
                         CenteredHeroCarousel(
                             books = heroItems,
                             library = library,
@@ -231,6 +253,25 @@ fun Discover(openSearch: (SearchFilter) -> Unit) {
                         ) {
                             LoadingIndicator()
                         }
+                    }
+                }
+
+                if (!home.loading && !feed.isEmpty && feed.verificationUrl != null) {
+                    item(key = "home-verify") {
+                        Box(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
+                            Notice("Один из источников требует проверки в браузере") {
+                                model.challenge.value = Challenge(feed.verificationUrl) { model.refresh() }
+                            }
+                        }
+                    }
+                }
+
+                if (spotlight != null) {
+                    item(key = "home-spotlight") {
+                        EditorialSpotlightSection(
+                            manga = spotlight,
+                            onOpen = { ops.open(spotlight) }
+                        )
                     }
                 }
 
@@ -279,14 +320,18 @@ fun Discover(openSearch: (SearchFilter) -> Unit) {
                     item(key = "home-retry") {
                         Column(Modifier.padding(horizontal = 16.dp)) {
                             if (feed.isEmpty) {
-                                Notice("Не удалось загрузить подборки") { model.refresh() }
+                                val errorText = feed.errors.values.distinct().joinToString(" · ")
+                                    .ifBlank { "Не удалось загрузить подборки" }
+                                Notice(errorText) {
+                                    val url = feed.verificationUrl
+                                    if (url != null) {
+                                        model.challenge.value = Challenge(url) { model.refresh() }
+                                    } else {
+                                        model.refresh()
+                                    }
+                                }
                             } else {
                                 Link("Загрузить ещё", R.drawable.ic_refresh) { model.loadMore(retry = true) }
-                            }
-                            feed.verificationUrl?.let { url ->
-                                Link("Проверить источник", R.drawable.ic_link) {
-                                    model.challenge.value = Challenge(url) { model.refresh() }
-                                }
                             }
                         }
                     }
@@ -302,11 +347,13 @@ private fun AmbientHeroGlow(manga: Manga?, dark: Boolean) {
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(420.dp)
+            .height(520.dp)
     ) {
         if (Build.VERSION.SDK_INT >= 31 && manga != null && manga.cover.isNotBlank()) {
+            val cover = coverModel(manga)
+            val glowModel = remember(cover) { cover.newBuilder().crossfade(280).build() }
             AsyncImage(
-                model = coverModel(manga),
+                model = glowModel,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize().blur(48.dp).alpha(if (dark) 0.28f else 0.18f)
@@ -421,9 +468,13 @@ private fun CenteredHeroCarousel(
         AnimatedContent(
             targetState = activeIndex to activeBook,
             transitionSpec = {
-                val direction = if (targetState.first >= initialState.first) 1 else -1
-                slideInHorizontally(tween(200)) { it * direction } togetherWith
-                    slideOutHorizontally(tween(200)) { -it * direction }
+                if (targetState.first == initialState.first) {
+                    EnterTransition.None togetherWith ExitTransition.None
+                } else {
+                    val direction = if (targetState.first > initialState.first) 1 else -1
+                    slideInHorizontally(tween(200)) { it * direction } togetherWith
+                        slideOutHorizontally(tween(200)) { -it * direction }
+                }
             },
             label = "heroCaption"
         ) { (idx, book) ->
@@ -434,12 +485,17 @@ private fun CenteredHeroCarousel(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
+                val langTag = book.languageTag(model.sourceLanguage(book.sourceId), maxShown = 3)
                 val rankLine = buildString {
                     append("НА ПИКЕ СЕГОДНЯ · #")
                     append(idx + 1)
                     book.rating?.let {
                         append(" · ")
                         append("%.1f".format(it))
+                    }
+                    langTag?.let {
+                        append(" · ")
+                        append(it)
                     }
                 }
                 Text(
@@ -452,7 +508,7 @@ private fun CenteredHeroCarousel(
                     maxLines = 1
                 )
                 Text(
-                    text = book.title,
+                    text = book.displayTitle(),
                     style = MaterialTheme.typography.headlineSmall,
                     color = C.onSurface,
                     textAlign = TextAlign.Center,
@@ -581,6 +637,111 @@ private fun ShelfHeader(
 }
 
 @Composable
+private fun EditorialSpotlightSection(
+    manga: Manga,
+    onOpen: () -> Unit
+) {
+    val model = vm
+    val langTag = manga.languageTag(model.sourceLanguage(manga.sourceId), maxShown = 2)
+    val topMeta = meta(manga.rating?.let { "%.1f".format(it) }, langTag)
+    val summary = remember(manga.description, manga.genres, manga.year, manga.sourceId) {
+        manga.description
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+            .ifBlank {
+                meta(
+                    manga.genres.take(3).joinToString(" · "),
+                    manga.year?.toString(),
+                    model.label(manga.sourceId)
+                )
+            }
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 18.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text("Выбор дня", style = MaterialTheme.typography.titleLarge)
+            if (topMeta.isNotEmpty()) {
+                Text(
+                    text = topMeta,
+                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                    color = C.onSurfaceVariant,
+                    maxLines = 1
+                )
+            }
+        }
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = C.surfaceContainer,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(22.dp))
+                .clickable(onClick = onOpen)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(13.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Cover(
+                    m = manga,
+                    modifier = Modifier
+                        .width(84.dp)
+                        .height(124.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Text(
+                        text = manga.displayTitle(),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = C.onSurface,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (summary.isNotEmpty()) {
+                        Text(
+                            text = summary,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = C.onSurfaceVariant,
+                            maxLines = 3,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Spacer(Modifier.height(3.dp))
+                    Button(
+                        onClick = onOpen,
+                        shape = RoundedCornerShape(999.dp),
+                        contentPadding = PaddingValues(horizontal = 15.dp, vertical = 0.dp),
+                        modifier = Modifier.height(36.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = C.primary,
+                            contentColor = C.onPrimary
+                        )
+                    ) {
+                        Symbol(R.drawable.ic_play_arrow, null, size = 16, color = C.onPrimary)
+                        Spacer(Modifier.width(5.dp))
+                        Text("Открыть", style = MaterialTheme.typography.labelLarge)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun CoverShelfRow(
     shelf: RecommendationShelf,
     onOpen: (Manga) -> Unit,
@@ -617,7 +778,7 @@ internal fun CoverGridCard(
     val model = vm
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomStart = 6.dp, bottomEnd = 6.dp))
             .clickable(onClick = onClick)
     ) {
         Cover(
@@ -627,28 +788,30 @@ internal fun CoverGridCard(
                 .aspectRatio(2f / 3f)
                 .clip(RoundedCornerShape(16.dp))
         )
-        Spacer(Modifier.height(6.dp))
-        Text(
-            text = manga.title,
-            style = MaterialTheme.typography.titleSmall,
-            color = C.onSurface,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis
-        )
-        val sub = meta(
-            manga.rating?.let { "%.1f".format(it) },
-            manga.year?.toString(),
-            model.label(manga.sourceId)
-        )
-        if (sub.isNotEmpty()) {
-            Spacer(Modifier.height(1.dp))
+        Column(Modifier.padding(start = 4.dp, end = 4.dp, top = 6.dp, bottom = 4.dp)) {
             Text(
-                text = sub,
-                style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                color = C.onSurfaceVariant,
-                maxLines = 1,
+                text = manga.displayTitle(),
+                style = MaterialTheme.typography.titleSmall,
+                color = C.onSurface,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
+            val langTag = manga.languageTag(model.sourceLanguage(manga.sourceId), maxShown = 2)
+            val sub = meta(
+                manga.rating?.let { "%.1f".format(it) } ?: manga.year?.toString(),
+                langTag,
+                model.label(manga.sourceId)
+            )
+            if (sub.isNotEmpty()) {
+                Spacer(Modifier.height(1.dp))
+                Text(
+                    text = sub,
+                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                    color = C.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 }

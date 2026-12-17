@@ -2,6 +2,7 @@ package app.koma.reader.storage
 
 import app.koma.reader.core.Chapter
 import app.koma.reader.core.Manga
+import app.koma.reader.core.MangaRef
 import app.koma.reader.ml.SpeechBubble
 import app.koma.reader.ml.TranslatedPage
 import kotlinx.coroutines.CompletableDeferred
@@ -161,17 +162,31 @@ class StorageTest {
         // Running worker -> states stay untouched.
         assertEquals(tasks, reconcileTaskStates(tasks, queueWorkerRunning = true))
 
-        // Stopped/dead worker -> DOWNLOADING & TRANSLATING reset to QUEUED, PAUSED/ERROR preserved.
+        // Stopped/dead worker -> DOWNLOADING resets to QUEUED, orphaned TRANSLATING pauses so
+        // cold start never silently loads a multi-GB LLM, and PAUSED/ERROR are preserved.
         val reconciled = reconcileTaskStates(tasks, queueWorkerRunning = false)
         assertEquals("QUEUED", reconciled[0].state)
         assertNull(reconciled[0].error)
         assertEquals(0.25f, reconciled[0].progress, 0.0001f)
-        assertEquals("QUEUED", reconciled[1].state)
+        assertEquals("PAUSED", reconciled[1].state)
         assertNull(reconciled[1].error)
         assertEquals(0.72f, reconciled[1].progress, 0.0001f)
         assertEquals("PAUSED", reconciled[2].state)
         assertEquals("ERROR", reconciled[3].state)
         assertEquals("boom", reconciled[3].error)
+    }
+
+    @Test fun mangaOwnsChapterAcceptsPrimaryAndAltSourceChapters() {
+        val manga = Manga(
+            id = "solo-ru",
+            sourceId = "remanga",
+            title = "Поднятие уровня",
+            altSources = listOf(MangaRef(id = "solo-md", sourceId = "mangadex", language = "en"))
+        )
+        assertTrue(manga.ownsChapter(Chapter("c1", "solo-ru", "remanga", 1.0, "ru")))
+        assertTrue(manga.ownsChapter(Chapter("c2", "solo-md", "mangadex", 1.0, "en")))
+        assertFalse(manga.ownsChapter(Chapter("c3", "other", "mangadex", 1.0, "en")))
+        assertFalse(manga.ownsChapter(Chapter("c4", "solo-ru", "other-src", 1.0, "ru")))
     }
 
     @Test fun chargerGateAppliesOnlyToUnattendedDownloadedTranslateTasks() {

@@ -117,7 +117,10 @@ internal class MangaDex(private val client: OkHttpClient) : MangaSource {
     }
 
     override suspend fun search(query: String) = catalog("relevance", query)
-    override suspend fun getLatest() = catalog("latestUploadedChapter")
+    override suspend fun getLatest(): List<Manga> {
+        val list = catalog("latestUploadedChapter")
+        return if (list.isEmpty()) list else attachRatings(list)
+    }
 
     override suspend fun getTrending() = ranked("followedCount")
 
@@ -205,7 +208,7 @@ internal class MangaDex(private val client: OkHttpClient) : MangaSource {
                 .getJSONArray("data").objects().map(::parseManga).distinctBy { it.key }
         }
         if (list.isEmpty()) return list
-        if (!isTextSearch && page == 0 && (effectiveSort == CatalogSort.RATING || effectiveSort == CatalogSort.POPULAR)) {
+        if (!isTextSearch) {
             return attachRatings(list)
         }
         return list
@@ -220,7 +223,23 @@ internal class MangaDex(private val client: OkHttpClient) : MangaSource {
         } catch (_: IOException) {
             return list
         }
-        return list.map { it.copy(rating = statistics.score(it.id)) }
+        return list.map { item ->
+            val stat = statistics.optJSONObject(item.id)
+            val ratingObj = stat?.optJSONObject("rating")
+            val score = ratingObj?.optDouble("bayesian")?.takeIf { it.isFinite() && it > 0 }
+                ?: ratingObj?.optDouble("average")?.takeIf { it.isFinite() && it > 0 }
+            val dist = ratingObj?.optJSONObject("distribution")
+            val distVotes = dist?.let { d ->
+                var sum = 0
+                d.keys().forEach { k -> sum += d.optInt(k, 0).coerceAtLeast(0) }
+                sum.takeIf { it > 0 }
+            }
+            val follows = stat?.optInt("follows", -1)?.takeIf { it >= 0 }
+            item.copy(
+                rating = score ?: item.rating,
+                ratingVotes = distVotes ?: follows ?: item.ratingVotes
+            )
+        }
     }
 
     suspend fun ranked(order: String): List<Manga> {
@@ -228,9 +247,6 @@ internal class MangaDex(private val client: OkHttpClient) : MangaSource {
         if (list.isEmpty()) return list
         return attachRatings(list)
     }
-
-    private fun JSONObject.score(id: String) = optJSONObject(id)?.optJSONObject("rating")
-        ?.optDouble("bayesian")?.takeIf { it.isFinite() && it > 0 }
 
     private suspend fun catalog(order: String, query: String? = null): List<Manga> {
         val url = api("manga").withMetadata().apply {
@@ -302,6 +318,11 @@ internal class MangaDex(private val client: OkHttpClient) : MangaSource {
         val cover = relations.firstOrNull { it.string("type") == "cover_art" }
             ?.optJSONObject("attributes")?.string("fileName")
         val links = attributes.optJSONObject("links")
+        val availableLangs = attributes.optJSONArray("availableTranslatedLanguages").strings()
+            .map { it.lowercase().substringBefore('-') }
+            .filter { it in setOf("ru", "en", "ja", "ko", "zh") }
+            .distinct()
+            .sortedBy { listOf("ru", "en", "ja", "ko", "zh").indexOf(it) }
         return Manga(
             id, descriptor.id, title,
             aliases = (main.translations() + others.flatMap { it.translations() }).distinct() - title,
@@ -323,7 +344,8 @@ internal class MangaDex(private val client: OkHttpClient) : MangaSource {
             },
             year = attributes.optInt("year").takeIf { it > 0 },
             anilistId = links?.string("al")?.toIntOrNull(),
-            malId = links?.string("mal")?.toIntOrNull()
+            malId = links?.string("mal")?.toIntOrNull(),
+            languages = availableLangs
         )
     }
 

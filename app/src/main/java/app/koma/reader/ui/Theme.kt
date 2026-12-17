@@ -93,18 +93,80 @@ fun Symbol(id: Int, text: String? = null, size: Int = 18, color: Color = LocalCo
     Icon(painterResource(id), text, Modifier.size(size.dp), tint = color)
 
 @Composable
-fun Square(id: Int, text: String, label: Boolean = false, primary: Boolean = false, action: () -> Unit) {
+fun Square(
+    id: Int,
+    text: String,
+    label: Boolean = false,
+    primary: Boolean = false,
+    tonal: Boolean = label,
+    action: () -> Unit
+) {
     val src = remember { MutableInteractionSource() }
     val pressed by src.collectIsPressedAsState()
-    val scale by animateFloatAsState(if (pressed) .91f else 1f, spring(stiffness = 600f))
-    val bg = if (primary) C.primary else if (label) C.secondaryContainer else C.surfaceContainerHighest
-    val fg = if (primary) C.onPrimary else if (label) C.onSecondaryContainer else C.onSurface
+    val scale by animateFloatAsState(if (pressed) .91f else 1f, spring(stiffness = 600f), label = "sqScale")
+    val bg = when {
+        primary -> C.primary
+        tonal -> C.secondaryContainer
+        else -> C.surfaceContainerHighest
+    }
+    val fg = when {
+        primary -> C.onPrimary
+        tonal -> C.onSecondaryContainer
+        else -> C.onSurface
+    }
     Row(Modifier.scale(scale).height(40.dp).widthIn(min = 40.dp).clip(RoundedCornerShape(14.dp))
         .background(bg).clickable(src, LocalIndication.current, role = Role.Button, onClick = action)
         .padding(horizontal = if (label) 12.dp else 8.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center) {
         Symbol(id, if (label) null else text, color = fg)
         if (label) Text(text, Modifier.padding(start = 6.dp), style = MaterialTheme.typography.labelLarge, color = fg)
+    }
+}
+
+@Composable
+fun ExpressiveChip(
+    label: String,
+    selected: Boolean,
+    icon: Int? = null,
+    onClick: () -> Unit
+) {
+    val touch = remember { MutableInteractionSource() }
+    val pressed by touch.collectIsPressedAsState()
+    val scale by animateFloatAsState(if (pressed) 0.94f else 1f, spring(stiffness = 620f), label = "chipScale")
+    val corner by animateDpAsState(if (selected) 16.dp else 11.dp, spring(stiffness = 500f), label = "chipCorner")
+    val bg by animateColorAsState(
+        targetValue = if (selected) C.primaryContainer else C.surfaceContainerHigh,
+        label = "chipBg"
+    )
+    val fg by animateColorAsState(
+        targetValue = if (selected) C.onPrimaryContainer else C.onSurfaceVariant,
+        label = "chipFg"
+    )
+    Row(
+        modifier = Modifier
+            .scale(scale)
+            .height(36.dp)
+            .clip(RoundedCornerShape(corner))
+            .background(bg)
+            .semantics { this.selected = selected }
+            .clickable(touch, LocalIndication.current, role = Role.Button, onClick = onClick)
+            .padding(horizontal = if (selected || icon != null) 12.dp else 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        if (selected) {
+            Symbol(R.drawable.ic_check, null, size = 15, color = fg)
+        } else if (icon != null) {
+            Symbol(icon, null, size = 15, color = fg)
+        }
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium.copy(
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+            ),
+            color = fg,
+            maxLines = 1
+        )
     }
 }
 
@@ -257,29 +319,138 @@ fun Connected(labels: List<String>, selected: Set<Int>, icons: List<Int> = empty
     }
 }
 
+data class DockFabAction(
+    val icon: Int,
+    val label: String,
+    val onClick: () -> Unit
+)
+
 @Composable
-fun Dock(selected: Int, badge: Int, change: (Int) -> Unit) {
+fun Dock(
+    selected: Int,
+    badge: Int,
+    fab: DockFabAction? = null,
+    change: (Int) -> Unit
+) {
     val labels = listOf("Обзор", "Полка", "Новое", "Офлайн")
-    val icons = listOf(R.drawable.ic_explore, R.drawable.ic_local_library, R.drawable.ic_notifications, R.drawable.ic_download)
-    HorizontalFloatingToolbar(expanded = true, modifier = Modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(6.dp),
-        colors = FloatingToolbarDefaults.standardFloatingToolbarColors(toolbarContainerColor = C.surfaceContainerHighest)) {
-        labels.forEachIndexed { i, title ->
-            val active = i == selected
-            val weight by animateFloatAsState(if (active) 2.2f else 1f, spring(.78f, 480f))
-            val bg by animateColorAsState(if (active) C.primaryContainer else Color.Transparent)
-            val fg = if (active) C.onPrimaryContainer else C.onSurfaceVariant
-            Row(Modifier.weight(weight).height(52.dp).clip(RoundedCornerShape(26.dp)).background(bg)
-                .semantics { this.selected = active }.clickable(role = Role.Tab) { change(i) },
-                verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.Center) {
-                BadgedBox(badge = {
-                    if (i == 2 && badge > 0) Badge(containerColor = C.primary, contentColor = C.onPrimary) {
-                        Text(if (badge > 99) "99+" else badge.toString())
+    val icons = listOf(
+        R.drawable.ic_explore,
+        R.drawable.ic_local_library,
+        R.drawable.ic_notifications,
+        R.drawable.ic_download
+    )
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Surface(
+            modifier = Modifier.weight(1f),
+            shape = RoundedCornerShape(24.dp),
+            color = C.surfaceContainerHigh,
+            shadowElevation = 8.dp
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(5.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                labels.forEachIndexed { i, title ->
+                    val active = i == selected
+                    val bg by animateColorAsState(
+                        targetValue = if (active) C.primaryContainer else Color.Transparent,
+                        label = "dockSlotBg"
+                    )
+                    val fg by animateColorAsState(
+                        targetValue = if (active) C.onPrimaryContainer else C.onSurfaceVariant,
+                        label = "dockSlotFg"
+                    )
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(50.dp)
+                            .clip(RoundedCornerShape(19.dp))
+                            .background(bg)
+                            .semantics { this.selected = active }
+                            .clickable(role = Role.Tab) { change(i) },
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically)
+                    ) {
+                        BadgedBox(
+                            badge = {
+                                if (i == 2 && badge > 0) {
+                                    Badge(
+                                        containerColor = C.primary,
+                                        contentColor = C.onPrimary
+                                    ) {
+                                        Text(if (badge > 99) "99+" else badge.toString())
+                                    }
+                                }
+                            }
+                        ) {
+                            Symbol(icons[i], null, 20, fg)
+                        }
+                        Text(
+                            text = title,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 10.sp,
+                                lineHeight = 12.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium
+                            ),
+                            color = fg,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
-                }) { Symbol(icons[i], if (active) null else title, 20, fg) }
-                AnimatedVisibility(active) {
-                    Text(title, Modifier.padding(start = 7.dp), style = MaterialTheme.typography.labelLarge,
-                        color = fg, maxLines = 1)
+                }
+            }
+        }
+
+        AnimatedVisibility(
+            visible = fab != null,
+            enter = fadeIn(tween(180)) + scaleIn(tween(180), initialScale = 0.85f),
+            exit = fadeOut(tween(140)) + scaleOut(tween(140), targetScale = 0.85f)
+        ) {
+            val action = fab ?: return@AnimatedVisibility
+            val touch = remember { MutableInteractionSource() }
+            val pressed by touch.collectIsPressedAsState()
+            val scale by animateFloatAsState(
+                targetValue = if (pressed) 0.92f else 1f,
+                animationSpec = spring(stiffness = 620f),
+                label = "dockFabScale"
+            )
+            val corner by animateDpAsState(
+                targetValue = if (pressed) 15.dp else 20.dp,
+                animationSpec = spring(stiffness = 520f),
+                label = "dockFabCorner"
+            )
+            Surface(
+                modifier = Modifier
+                    .size(60.dp)
+                    .scale(scale),
+                shape = RoundedCornerShape(corner),
+                color = C.primary,
+                contentColor = C.onPrimary,
+                shadowElevation = 8.dp
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clickable(touch, LocalIndication.current, role = Role.Button, onClick = action.onClick),
+                    contentAlignment = Alignment.Center
+                ) {
+                    AnimatedContent(
+                        targetState = action.icon to action.label,
+                        transitionSpec = {
+                            (fadeIn(tween(160)) + scaleIn(tween(160), initialScale = 0.86f))
+                                .togetherWith(fadeOut(tween(120)))
+                        },
+                        label = "dockFabIcon"
+                    ) { (iconRes, desc) ->
+                        Symbol(iconRes, desc, size = 23, color = C.onPrimary)
+                    }
                 }
             }
         }

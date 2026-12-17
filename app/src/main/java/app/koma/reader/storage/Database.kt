@@ -203,7 +203,7 @@ abstract class KomaDao {
     @Query("UPDATE download_queue SET state=:state, progress=:progress, error=:error WHERE `key`=:key AND request=:request AND state != 'PAUSED'")
     abstract suspend fun advance(key: String, request: String, state: String, progress: Float, error: String?): Int
 
-    @Query("UPDATE download_queue SET state='QUEUED', error=NULL WHERE state IN ('DOWNLOADING', 'TRANSLATING')")
+    @Query("UPDATE download_queue SET state = CASE WHEN state = 'TRANSLATING' THEN 'PAUSED' ELSE 'QUEUED' END, error=NULL WHERE state IN ('DOWNLOADING', 'TRANSLATING')")
     abstract suspend fun resetActiveTasks(): Int
 
     @Query("UPDATE download_queue SET state='QUEUED', error=NULL WHERE `key`=:key AND request=:request AND state IN ('DOWNLOADING', 'TRANSLATING')")

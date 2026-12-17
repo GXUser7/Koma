@@ -8,9 +8,11 @@ package app.koma.reader.ui
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.LocalIndication
@@ -106,16 +108,52 @@ import app.koma.reader.core.PublishStatus
 import app.koma.reader.core.SearchFilter
 import app.koma.reader.sources.Sources
 import app.koma.reader.sources.VerificationRequired
-import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
 
 internal val SearchFilterSaver = Saver<SearchFilter, String>(
-    save = { Json.encodeToString(it) },
-    restore = { runCatching { Json.decodeFromString<SearchFilter>(it) }.getOrNull() }
+    save = { f ->
+        JSONObject()
+            .put("q", f.query)
+            .put("g", JSONArray(f.genres.toList()))
+            .put("eg", JSONArray(f.excludedGenres.toList()))
+            .put("o", JSONArray(f.origins.map { it.name }))
+            .put("st", JSONArray(f.statuses.map { it.name }))
+            .put("sort", f.sort.name)
+            .put("src", f.sourceId ?: JSONObject.NULL)
+            .toString()
+    },
+    restore = { raw ->
+        runCatching {
+            val obj = JSONObject(raw)
+            fun JSONArray?.toStrings(): List<String> =
+                if (this == null) emptyList() else (0 until length()).mapNotNull { optString(it).takeIf(String::isNotEmpty) }
+            SearchFilter(
+                query = obj.optString("q", ""),
+                genres = obj.optJSONArray("g").toStrings().toSet(),
+                excludedGenres = obj.optJSONArray("eg").toStrings().toSet(),
+                origins = obj.optJSONArray("o").toStrings().mapNotNull { runCatching { OriginType.valueOf(it) }.getOrNull() }.toSet(),
+                statuses = obj.optJSONArray("st").toStrings().mapNotNull { runCatching { PublishStatus.valueOf(it) }.getOrNull() }.toSet(),
+                sort = runCatching { CatalogSort.valueOf(obj.optString("sort", CatalogSort.POPULAR.name)) }
+                    .getOrDefault(CatalogSort.POPULAR),
+                sourceId = if (obj.isNull("src")) null else obj.optString("src").takeIf(String::isNotBlank)
+            )
+        }.getOrNull()
+    }
 )
 
-private class SearchViewModel(sources: Sources) : ViewModel() {
-    val session = SearchSession(viewModelScope, sources::browse)
+private class SearchViewModel(sources: Sources, initialFilter: SearchFilter) : ViewModel() {
+    val session = SearchSession(viewModelScope) { filter, priority, page, onPartial ->
+        val raw = sources.browse(filter, priority, page, onPartial)
+        if (raw.isEmpty()) raw else sources.enrichMetadata(raw)
+    }
+    private val _filter = MutableStateFlow(initialFilter)
+    val filter = _filter.asStateFlow()
+    fun updateFilter(next: SearchFilter) {
+        _filter.value = next
+    }
 }
 
 @Composable
@@ -127,9 +165,14 @@ internal fun DiscoverSearchScreen(initialFilter: SearchFilter, onBack: () -> Uni
     val focusManager = LocalFocusManager.current
     val gridState = rememberLazyGridState()
 
-    var filter by rememberSaveable(stateSaver = SearchFilterSaver) { mutableStateOf(initialFilter) }
+    var savedFilter by rememberSaveable(stateSaver = SearchFilterSaver) { mutableStateOf(initialFilter) }
     var showFilterSheet by rememberSaveable { mutableStateOf(false) }
-    val searchModel: SearchViewModel = viewModel { SearchViewModel(model.sources) }
+    val searchModel: SearchViewModel = viewModel { SearchViewModel(model.sources, savedFilter) }
+    val filter by searchModel.filter.collectAsStateWithLifecycle()
+    fun setFilter(next: SearchFilter) {
+        savedFilter = next
+        searchModel.updateFilter(next)
+    }
     val session = searchModel.session
     val request = SearchRequest(filter, prefs.priority, prefs.mirrors)
     val retained by session.results.collectAsStateWithLifecycle()
@@ -185,11 +228,6 @@ internal fun DiscoverSearchScreen(initialFilter: SearchFilter, onBack: () -> Uni
         if (previous != null && previous != request) gridState.requestScrollToItem(0)
         session.search(request)
     }
-    LaunchedEffect(error) {
-        if (error is VerificationRequired) {
-            model.challenge.value = Challenge(error.url) { session.retry(error) }
-        }
-    }
 
     // The request runs in the destination scope, independent of the loading indicator.
     LaunchedEffect(gridState, request, state.page) {
@@ -211,6 +249,7 @@ internal fun DiscoverSearchScreen(initialFilter: SearchFilter, onBack: () -> Uni
         animationSpec = spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium),
         label = "searchBarDockClearance"
     )
+    val bottomEdgeTravelPx = with(density) { (dockClearance + 24.dp).roundToPx() } + maxOf(imeBottomPx, navBottomPx)
 
     Box(
         modifier = Modifier
@@ -253,7 +292,7 @@ internal fun DiscoverSearchScreen(initialFilter: SearchFilter, onBack: () -> Uni
                 )
                 if (filter.isActive) {
                     TextButton(
-                        onClick = { filter = SearchFilter() },
+                        onClick = { setFilter(SearchFilter()) },
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                     ) {
                         Text("Сбросить", style = MaterialTheme.typography.labelLarge, color = C.primary)
@@ -278,7 +317,12 @@ internal fun DiscoverSearchScreen(initialFilter: SearchFilter, onBack: () -> Uni
                     }
                     error != null && results.isEmpty() -> {
                         Box(Modifier.padding(16.dp)) {
-                            Notice(error.message ?: "Источник не отвечает") { session.retry(error) }
+                            val retryAction: () -> Unit = if (error is VerificationRequired) {
+                                { model.challenge.value = Challenge(error.url) { session.retry(error) } }
+                            } else {
+                                { session.retry(error) }
+                            }
+                            Notice(error.message ?: "Источник не отвечает", retryAction)
                         }
                     }
                     results.isEmpty() -> {
@@ -309,7 +353,12 @@ internal fun DiscoverSearchScreen(initialFilter: SearchFilter, onBack: () -> Uni
                             }
                             if (error != null) {
                                 item(span = { GridItemSpan(maxLineSpan) }, key = "search-retry") {
-                                    Notice(error.message ?: "Не удалось загрузить ещё") { session.retry(error) }
+                                    val retryAction: () -> Unit = if (error is VerificationRequired) {
+                                        { model.challenge.value = Challenge(error.url) { session.retry(error) } }
+                                    } else {
+                                        { session.retry(error) }
+                                    }
+                                    Notice(error.message ?: "Не удалось загрузить ещё", retryAction)
                                 }
                             } else if (loadingMore) {
                                 item(span = { GridItemSpan(maxLineSpan) }, key = "search-loading-more") {
@@ -335,15 +384,15 @@ internal fun DiscoverSearchScreen(initialFilter: SearchFilter, onBack: () -> Uni
                 .align(Alignment.BottomCenter)
                 .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
                 .padding(start = 16.dp, end = 16.dp, bottom = dockClearance),
-            enter = slideInVertically(spring(stiffness = Spring.StiffnessMedium)) { it },
-            exit = slideOutVertically(spring(stiffness = Spring.StiffnessMedium)) { it }
+            enter = slideInVertically(tween(220)) { it + bottomEdgeTravelPx },
+            exit = slideOutVertically(tween(180, easing = FastOutLinearInEasing)) { it + bottomEdgeTravelPx }
         ) {
             BottomSearchBar(
                 query = filter.query,
                 activeFilterCount = filter.activeFilterCount,
                 interactionSource = inputInteraction,
                 focused = inputFocused,
-                onQueryChange = { q -> filter = filter.copy(query = q) },
+                onQueryChange = { q -> setFilter(filter.copy(query = q)) },
                 onSubmit = {
                     focusManager.clearFocus()
                     gridState.requestScrollToItem(0)
@@ -362,7 +411,7 @@ internal fun DiscoverSearchScreen(initialFilter: SearchFilter, onBack: () -> Uni
             initial = filter,
             onDismiss = { showFilterSheet = false },
             onApply = {
-                filter = it
+                setFilter(it)
                 showFilterSheet = false
             }
         )

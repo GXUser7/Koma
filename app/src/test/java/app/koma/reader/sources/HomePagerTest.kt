@@ -115,4 +115,74 @@ class HomePagerTest {
         assertTrue(result.canRetry)
         assertEquals(4, requests)
     }
+
+    @Test fun heroAndLatestKeepOwnedShelfItemsWhileDeduplicatingRecommendations() = runBlocking {
+        val ownedHero = book("owned")
+        val ownedLatest = book("mal-owned").copy(malId = 9)
+        val curated = HomeFeed(
+            hero = listOf(ownedHero, book("hero2")),
+            shelves = listOf(
+                RecommendationShelf("latest", "Свежие релизы", items = listOf(ownedLatest, ownedHero)),
+                RecommendationShelf("for-you", "Для тебя", items = listOf(ownedHero, book("fresh")))
+            )
+        )
+        val pager = HomePager(listOf("a"), taste) { _, page ->
+            if (page == 0) listOf(ownedHero, ownedLatest, book("fresh"), book("rec")) else emptyList()
+        }
+        val result = pager.start({ curated }) {}
+        assertEquals(listOf("owned", "hero2"), result.hero.map { it.id })
+        assertEquals(listOf("mal-owned"), result.shelves.first { it.id == "latest" }.items.map { it.id })
+        assertEquals(listOf("fresh"), result.shelves.first { it.id == "for-you" }.items.map { it.id })
+        assertEquals(listOf("rec"), result.recommendations.map { it.id })
+    }
+
+    @Test fun startStopsAfterFirstWaveOnceQueueHasEnoughItems() = runBlocking {
+        val touched = ConcurrentHashMap.newKeySet<String>()
+        val ids = (1..16).map { "src-$it" }
+        val pager = HomePager(ids, taste) { id, _ ->
+            touched.add(id)
+            List(10) { book("$it", id) }
+        }
+        val first = pager.start({ top }) {}
+        assertEquals(32, first.recommendations.size)
+        assertEquals(8, touched.size)
+        assertTrue(first.hasMore)
+    }
+
+    @Test fun detectsPaginationLoopWhenLaterPageRepeatsPageZero() = runBlocking {
+        val pager = HomePager(listOf("a"), taste) { _, page ->
+            when (page) {
+                0 -> listOf(book("0"), book("1"))
+                1 -> listOf(book("2"), book("3"))
+                else -> listOf(book("0"), book("1"))
+            }
+        }
+        var state = pager.start({ top }) {}
+        state = pager.next()
+        assertEquals(listOf("0", "1", "2", "3"), state.recommendations.map { it.id })
+        state = pager.next()
+        assertFalse(state.hasMore)
+        assertFalse(state.canRetry)
+    }
+
+    @Test fun rankAndFilterRecommendationsRemovesNsfwJunkAndPrioritizesTasteAndQuality() {
+        val actionTaste = taste.copy(
+            topGenres = listOf("Экшен", "Приключения"),
+            genreWeights = mapOf("Экшен" to 5.0, "Приключения" to 3.0)
+        )
+        val nsfw = book("nsfw", "desu").copy(rating = 9.1, genres = listOf("Adult", "Ecchi"))
+        val lowVoteTen = book("junk10", "remanga").copy(rating = 10.0, ratingVotes = 2)
+        val unrated = book("norate", "webtoons").copy(rating = null)
+        val greatFit = book("hit", "mangabuff").copy(rating = 8.9, ratingVotes = 25000, genres = listOf("Action", "Adventure"))
+        val goodOther = book("other", "mangadex").copy(rating = 8.4, ratingVotes = 15000, genres = listOf("Drama"))
+
+        val curated = rankAndFilterRecommendations(
+            listOf(nsfw, lowVoteTen, unrated, goodOther, greatFit),
+            actionTaste
+        )
+        assertFalse("Adult/nsfw titles must be filtered out", curated.any { it.id == "nsfw" })
+        assertEquals("hit", curated.first().id)
+        assertTrue(curated.indexOfFirst { it.id == "other" } < curated.indexOfFirst { it.id == "norate" })
+        assertTrue(curated.indexOfFirst { it.id == "other" } < curated.indexOfFirst { it.id == "junk10" })
+    }
 }

@@ -5,6 +5,7 @@ import app.koma.reader.core.Manga
 import app.koma.reader.core.RecommendationShelf
 import app.koma.reader.core.SearchFilter
 import app.koma.reader.core.canonicalGenreOrNull
+import app.koma.reader.core.displayTitle
 import app.koma.reader.storage.Feed
 import app.koma.reader.storage.KomaDao
 import app.koma.reader.storage.LibraryItem
@@ -141,9 +142,21 @@ class RecommendationEngine(
     ): Pair<HomePager, HomeFeed> = withContext(Dispatchers.IO) {
         val taste = buildTasteProfile(dao.all().first())
         val available = sources.descriptors.map { it.id }
-        val ids = priority.filter { it in available } + available + listOf("anilist", "shikimori")
-        val pager = HomePager(ids, taste) { id, page ->
-            catalogPage(id, page, mirrors[id].orEmpty(), forceRefresh)
+        val ids = priority.filter { it in available }.distinct()
+            .ifEmpty { listOf("remanga", "mangadex").filter { it in available } }
+        val topGenres = taste.topGenres.take(2)
+        val pager = HomePager(
+            ids = ids,
+            taste = taste,
+            sourceLanguage = sources::languageOf,
+            enrich = { sources.enrichMetadata(it) }
+        ) { id, page ->
+            val genreHint = when (page) {
+                0 -> topGenres.getOrNull(0)
+                1 -> topGenres.getOrNull(1)
+                else -> null
+            }
+            catalogPage(id, page, mirrors[id].orEmpty(), forceRefresh, genreHint)
         }
         val first = pager.start(
             loadShelves = { publish -> loadHome(priority, forceRefresh, taste, mirrors, publish) },
@@ -152,13 +165,19 @@ class RecommendationEngine(
         pager to first
     }
 
-    private suspend fun catalogPage(id: String, page: Int, mirror: String, force: Boolean): List<Manga> {
-        val key = "rec:catalog:$id:$mirror"
+    private suspend fun catalogPage(
+        id: String,
+        page: Int,
+        mirror: String,
+        force: Boolean,
+        preferredGenre: String? = null
+    ): List<Manga> {
+        val key = "rec4:catalog:$id:$mirror:${preferredGenre.orEmpty()}"
         val saved = if (page == 0) dao.feed(key) else null
         val cached = saved?.let { runCatching { json.decodeFromString<List<Manga>>(it.payload) }.getOrNull() }
         if (!force && !cached.isNullOrEmpty() && !saved.expired(SHORT_TTL_MS)) return cached
         val fresh = try {
-            withTimeoutOrNull(8_000L) { sources.recommendations(id, page) }
+            withTimeoutOrNull(CATALOG_PAGE_TIMEOUT_MS) { sources.recommendations(id, page, preferredGenre) }
                 ?: throw IOException("Источник не ответил вовремя")
         } catch (e: CancellationException) {
             throw e
@@ -185,9 +204,9 @@ class RecommendationEngine(
             .take(2).ifEmpty { listOf("remanga") }
 
         val top2 = taste.topGenres.take(2)
-        val forYouKey = if (top2.isNotEmpty()) "rec:for-you:${top2.joinToString(",")}" else "rec:for-you:cold"
+        val forYouKey = if (top2.isNotEmpty()) "rec2:for-you:${top2.joinToString(",")}" else "rec2:for-you:cold"
         val similarSeed = taste.seedManga
-        val similarKey = similarSeed?.let { "rec:similar:${it.key}" }
+        val similarKey = similarSeed?.let { "rec2:similar:${it.key}" }
 
         val stateLock = Mutex()
         var heroList: List<Manga> = emptyList()
@@ -230,7 +249,7 @@ class RecommendationEngine(
                         add(
                             RecommendationShelf(
                                 id = "similar",
-                                title = "Похоже на ${similarSeed.title}",
+                                title = "Похоже на ${similarSeed.displayTitle()}",
                                 subtitle = "По твоей истории чтения",
                                 items = cleanSimilar
                             )
@@ -252,11 +271,14 @@ class RecommendationEngine(
                     )
                 }
                 val buckets = latestSources.mapNotNull { latest[it] }
-                val cleanLatest = buildList {
-                    for (i in 0 until (buckets.maxOfOrNull { it.size } ?: 0)) {
-                        for (bucket in buckets) bucket.getOrNull(i)?.let(::add)
-                    }
-                }.distinctBy(::dedupId).take(18)
+                val cleanLatest = mergeMultilingual(
+                    buildList {
+                        for (i in 0 until (buckets.maxOfOrNull { it.size } ?: 0)) {
+                            for (bucket in buckets) bucket.getOrNull(i)?.let(::add)
+                        }
+                    },
+                    sources::languageOf
+                ).take(18)
                 if (cleanLatest.isNotEmpty()) {
                     val ids = cleanLatest.map { it.sourceId }.distinct()
                     add(
@@ -286,6 +308,7 @@ class RecommendationEngine(
             slot: String,
             cacheKey: String,
             ttlMs: Long,
+            timeoutMs: Long = 8_000L,
             assign: (List<Manga>) -> Unit,
             fetch: suspend () -> List<Manga>
         ) {
@@ -299,8 +322,9 @@ class RecommendationEngine(
                         if (!forceRefresh && !cachedFeed.expired(ttlMs)) return
                     }
                 }
-                val fresh = withTimeoutOrNull(8_000L) { fetch() }?.distinctBy(::dedupId)
+                val rawFresh = withTimeoutOrNull(timeoutMs) { fetch() }
                     ?: throw IOException("Источник не ответил вовремя")
+                val fresh = sources.enrichMetadata(mergeMultilingual(rawFresh, sources::languageOf))
                 if (fresh.isNotEmpty()) {
                     runCatching { dao.cache(Feed(cacheKey, json.encodeToString(fresh))) }
                     stateLock.withLock {
@@ -329,8 +353,9 @@ class RecommendationEngine(
             val heroJob = async {
                 loadSlot(
                     slot = "hero",
-                    cacheKey = "rec:hero",
+                    cacheKey = "rec2:hero",
                     ttlMs = SHORT_TTL_MS,
+                    timeoutMs = FALLBACK_CHAIN_TIMEOUT_MS,
                     assign = { heroList = it }
                 ) { sources.trending() }
             }
@@ -339,6 +364,7 @@ class RecommendationEngine(
                     slot = "for-you",
                     cacheKey = forYouKey,
                     ttlMs = LONG_TTL_MS,
+                    timeoutMs = FALLBACK_CHAIN_TIMEOUT_MS,
                     assign = { forYouList = it }
                 ) { fetchForYou(top2, priority) }
             }
@@ -355,8 +381,9 @@ class RecommendationEngine(
             val gemsJob = async {
                 loadSlot(
                     slot = "gems",
-                    cacheKey = "rec:gems",
+                    cacheKey = "rec2:gems",
                     ttlMs = LONG_TTL_MS,
+                    timeoutMs = FALLBACK_CHAIN_TIMEOUT_MS,
                     assign = { gemsList = it }
                 ) { fetchHiddenGems(priority) }
             }
@@ -364,7 +391,7 @@ class RecommendationEngine(
                 async {
                     loadSlot(
                         slot = "latest:$id",
-                        cacheKey = "rec:latest:$id:${mirrors[id].orEmpty()}",
+                        cacheKey = "rec2:latest:$id:${mirrors[id].orEmpty()}",
                         ttlMs = SHORT_TTL_MS,
                         assign = { latest[id] = it }
                     ) { sources.source(id).getLatest() }
@@ -427,7 +454,7 @@ class RecommendationEngine(
     }
 
     private suspend fun safeFetch(block: suspend () -> List<Manga>): List<Manga> = try {
-        withTimeoutOrNull(6_500) { block() }.orEmpty()
+        withTimeoutOrNull(FALLBACK_STEP_TIMEOUT_MS) { block() }.orEmpty()
     } catch (e: CancellationException) {
         throw e
     } catch (_: Exception) {
@@ -438,6 +465,7 @@ class RecommendationEngine(
         "mangadex" -> "MangaDex"
         "remanga" -> "ReManga"
         "anilist" -> "AniList"
+        "shikimori" -> "Shikimori"
         else -> sources.descriptors.firstOrNull { it.id == id }?.name ?: id
     }
 
@@ -447,6 +475,9 @@ class RecommendationEngine(
     companion object {
         internal const val SHORT_TTL_MS = 30 * 60_000L
         internal const val LONG_TTL_MS = 6 * 60 * 60_000L
+        private const val CATALOG_PAGE_TIMEOUT_MS = 5_000L
+        private const val FALLBACK_STEP_TIMEOUT_MS = 4_500L
+        private const val FALLBACK_CHAIN_TIMEOUT_MS = 16_000L
 
         internal fun normalizeTitle(text: String): String =
             Normalizer.normalize(text, Normalizer.Form.NFKC).lowercase().filter(Char::isLetterOrDigit)

@@ -36,6 +36,9 @@ class SearchSessionTest {
         }
         val saved = with(SearchFilterSaver) { scope.save(request.filter) }
         assertEquals(request.filter, SearchFilterSaver.restore(checkNotNull(saved)))
+        val empty = SearchFilter()
+        val savedEmpty = with(SearchFilterSaver) { scope.save(empty) }
+        assertEquals(empty, SearchFilterSaver.restore(checkNotNull(savedEmpty)))
         assertNull(SearchFilterSaver.restore("invalid"))
     }
 

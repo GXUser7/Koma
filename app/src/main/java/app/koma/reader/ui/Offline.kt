@@ -17,6 +17,7 @@ import androidx.compose.ui.unit.*
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.koma.reader.*
 import app.koma.reader.R
+import app.koma.reader.core.displayTitle
 import app.koma.reader.ml.*
 import coil3.imageLoader
 import kotlinx.coroutines.*
@@ -109,7 +110,7 @@ private fun backendLabel(kind: BackendKind?): String? = when (kind) {
 private data class Usage(val total: Long, val free: Long, val cache: Long, val chapters: Long, val space: Long)
 
 @Composable
-fun Offline() {
+fun Offline(importTrigger: Int = 0) {
     val model = vm
     val ops = actions.current
     val prefs by model.settings.collectAsStateWithLifecycle()
@@ -170,6 +171,13 @@ fun Offline() {
     }
     var importing by remember { mutableStateOf(false) }
     var importMenu by remember { mutableStateOf(false) }
+    var lastHandledImportTrigger by remember { mutableIntStateOf(importTrigger) }
+    LaunchedEffect(importTrigger) {
+        if (importTrigger > lastHandledImportTrigger) {
+            lastHandledImportTrigger = importTrigger
+            importMenu = true
+        }
+    }
     var lang by rememberSaveable { mutableStateOf("en") }
     val file = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) model.action {
@@ -232,17 +240,33 @@ fun Offline() {
                     }
                 }
                 val estimate = (needs * GB).toLong()
-                val alreadyResident = loadedProfile == activeProfile && activeBackend != null
-                val pendingEstimate = if (alreadyResident) 0L else estimate
+                val loadedId = loadedProfile
+                val alreadyResident = loadedId == activeProfile && activeBackend != null
                 val occupied = (usage.total - usage.free).coerceAtLeast(0L)
-                Scale(occupied, pendingEstimate, 0L, (usage.free - pendingEstimate).coerceAtLeast(0))
-                Meta(
-                    meta(
-                        "Занято ${bytes(occupied)}",
-                        if (alreadyResident) "Модель уже в памяти" else "Модель ~${bytes(estimate)}",
-                        "ОЗУ ${bytes(usage.total)}"
-                    )
-                )
+                Scale(occupied, 0L, 0L, usage.free.coerceAtLeast(0L))
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(Modifier.weight(1f)) {
+                        Meta(
+                            meta(
+                                "Занято ${bytes(occupied)}",
+                                when {
+                                    alreadyResident -> "В памяти"
+                                    loadedId != null -> "В памяти: ${shortProfileName(loadedId)}"
+                                    else -> "Не загружена (~${bytes(estimate)} при переводе)"
+                                },
+                                "ОЗУ ${bytes(usage.total)}"
+                            ),
+                            2
+                        )
+                    }
+                    if (loadedId != null) {
+                        Link("Выгрузить") { model.action { translator.unloadWarm() } }
+                    }
+                }
                 if (!alreadyResident && usage.free in 1 until estimate) {
                     Text("Мало свободной памяти для этого профиля", color = C.error, style = MaterialTheme.typography.bodySmall)
                 }
@@ -441,16 +465,16 @@ fun Offline() {
         }
         itemsIndexed(tasks, key = { _, task -> task.key }) { i, task ->
             val ch = task.chapter
-            val book = titles.find { it.key == "${ch.sourceId}:${ch.mangaId}" }
+            val book = titles.find {
+                it.key == "${ch.sourceId}:${ch.mangaId}" ||
+                    it.manga.altSources.any { ref -> ref.sourceId == ch.sourceId && ref.id == ch.mangaId }
+            }
             Segment(i, tasks.size, book?.manga, book?.let { { ops.open(it.manga) } }) {
                 Column(Modifier.weight(1f)) {
-                    Name(meta(book?.manga?.title, ch.caption()), 2)
+                    Name(meta(book?.manga?.displayTitle(), ch.caption()), 2)
                     TaskStatus(task)
                 }
                 TaskControl(task)
-                IconButton({ model.action { model.storage.cancel(task) } }, Modifier.size(28.dp)) {
-                    Symbol(R.drawable.ic_close, "Удалить задачу")
-                }
             }
         }
 

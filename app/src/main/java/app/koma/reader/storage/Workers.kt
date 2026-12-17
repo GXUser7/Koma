@@ -30,6 +30,7 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import app.koma.reader.core.Chapter
 import app.koma.reader.core.Manga
+import app.koma.reader.core.displayTitle
 import app.koma.reader.ml.MemoryPressureException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -219,10 +220,12 @@ internal fun reconcileTaskStates(
 ): List<DownloadTask> {
     if (queueWorkerRunning) return tasks
     return tasks.map { task ->
-        if (task.state == "DOWNLOADING" || task.state == "TRANSLATING") {
-            task.copy(state = "QUEUED", error = null)
-        } else {
-            task
+        when (task.state) {
+            "DOWNLOADING" -> task.copy(state = "QUEUED", error = null)
+            // Never auto-resume an orphaned LLM translation on cold start — leave it PAUSED so
+            // opening the app never silently loads a multi-GB model into RAM.
+            "TRANSLATING" -> task.copy(state = "PAUSED", error = null)
+            else -> task
         }
     }
 }
@@ -371,11 +374,16 @@ internal class ChapterJobs(private val app: Context, private val dao: KomaDao) {
         else dao.removeTask(task.key, task.request)
         // Cancel ONLY this single chapter's child job so other chapters in the draining queue keep going!
         if (activeTaskKey == task.key && activeTaskRequest == task.request) {
+            storage.translator.cancelActive()
             activeTaskJob?.cancel()
         }
         // Also cancel any legacy per-chapter work from pre-upgrade installs.
         runCatching { manager.cancelUniqueWork("download-" + task.key) }
         val eval = evaluate(storage, dao.taskList())
+        if (eval.nextRunnable == null && runnerState == RunnerState.IDLE) {
+            runCatching { manager.cancelUniqueWork(QUEUE_WORK) }
+            storage.translator.unloadIfIdle()
+        }
         updateWakeKickers(eval)
     }
 
@@ -396,6 +404,9 @@ internal class ChapterJobs(private val app: Context, private val dao: KomaDao) {
             val eval = evaluate(storage, tasks)
             if (eval.nextRunnable != null) {
                 kickLocked(expedited = eval.hasImmediateRunnable)
+            } else if (!workerRunning && runnerState == RunnerState.IDLE) {
+                // No runnable tasks (all paused/errored/blocked): cancel any stale queued worker so it never wakes idle.
+                runCatching { manager.cancelUniqueWork(QUEUE_WORK) }
             }
             updateWakeKickers(eval)
         }
@@ -482,11 +493,11 @@ internal class ChapterNotifications(private val context: Context) {
             it.number.toString().removeSuffix(".0")
         }
         val icon = android.R.drawable.stat_notify_more
-        val detail = build(UPDATES, icon, manga.title).setAutoCancel(true)
+        val detail = build(UPDATES, icon, manga.displayTitle()).setAutoCancel(true)
             .setContentText("Гл. $numbers").setGroup(GROUP).build()
         manager.notify(manga.key, 1, detail)
         val summary = build(UPDATES, icon, "Новые главы").setGroup(GROUP).setGroupSummary(true)
-            .setContentText("${manga.title} · $numbers").setAutoCancel(true).build()
+            .setContentText("${manga.displayTitle()} · $numbers").setAutoCancel(true).build()
         manager.notify(GROUP, 0, summary)
     }
 
@@ -552,8 +563,25 @@ class ChapterUpdateWorker(app: Context, params: WorkerParameters) : CoroutineWor
         for (book in storage.dao.followed()) {
             ensureActive()
             try {
-                val chapters = storage.source(book.manga.sourceId).getChapters(book.manga)
-                storage.merge(book.manga, chapters)
+                val primary = storage.source(book.manga.sourceId).getChapters(book.manga)
+                val primaryLangs = primary.mapTo(hashSetOf()) { it.language.lowercase().substringBefore('-') }
+                val altChapters = book.manga.altSources.flatMap { ref ->
+                    try {
+                        val altManga = book.manga.copy(
+                            id = ref.id,
+                            sourceId = ref.sourceId,
+                            url = ref.url,
+                            extra = ref.extra
+                        )
+                        storage.source(ref.sourceId).getChapters(altManga)
+                            .filter { it.language.lowercase().substringBefore('-') !in primaryLangs }
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                }
+                storage.merge(book.manga, primary + altChapters)
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: Exception) {
@@ -627,7 +655,8 @@ class DownloadAndTranslateWorker(app: Context, params: WorkerParameters) : Corou
                         val task = eval.nextRunnable ?: break
 
                         val chapter = task.chapter
-                        val mangaTitle = dao.item("${chapter.sourceId}:${chapter.mangaId}")?.manga?.title ?: chapter.title
+                        val mangaKey = dao.chapter(chapter.key)?.mangaKey ?: "${chapter.sourceId}:${chapter.mangaId}"
+                        val mangaTitle = dao.item(mangaKey)?.manga?.displayTitle() ?: chapter.title
                         val label = "$mangaTitle · Гл. ${chapter.number.toString().removeSuffix(".0")}"
                         val pendingOthers = (dao.taskList().count { it.state != "PAUSED" && it.state != "ERROR" } - 1).coerceAtLeast(0)
                         var lastProgress = task.progress

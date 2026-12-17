@@ -703,6 +703,7 @@ fun FocusPageView(
                 ReaderOverlay(
                     visible = overview,
                     edge = FocusDockSide.BOTTOM,
+                    enterDelayMs = 90,
                     modifier = Modifier.align(Alignment.BottomEnd)
                 ) {
                     Surface(
